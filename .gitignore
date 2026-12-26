@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+# Never track keys, recovery codes or vault data
+*.key
+key*.json
+*.cvlt
+.cloudvault-*
+recovery*.txt
+vault-data/
+.env
+.env.*
