@@ -10,5 +10,6 @@ recovery*.txt
 vault-data/
 state.json
 uploaded.json
+automatic.json
 .env
 .env.*

@@ -86,3 +86,21 @@ class AccessEndedError(RemoteError):
 class VaultStateError(VaultError):
     """The vault folder is missing, incomplete, damaged, already exists
     or is in use, or the vault was changed by another computer."""
+
+
+class VaultBusyError(VaultStateError):
+    """Another command is using the vault right now."""
+
+
+class ManyChangesError(VaultError):
+    """So many files changed that they may have been damaged.
+
+    ``changed`` of the ``known`` files that are in the vault already look
+    different on this computer. The vault was not changed.
+    """
+
+    def __init__(self, changed: int, known: int) -> None:
+        """Create the error for ``changed`` of ``known`` files."""
+        super().__init__(f"{changed:,} of {known:,} files have changed")
+        self.changed = changed
+        self.known = known

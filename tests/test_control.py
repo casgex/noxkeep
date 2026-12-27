@@ -977,8 +977,8 @@ exit 1
         warnings = []
         real = vault_module.Vault._cleanup_after_upload
 
-        def clean_up(vault, *args):
-            real(vault, *args)
+        def clean_up(vault, *args, **options):
+            real(vault, *args, **options)
             warnings.extend(vault.warnings)
 
         with patch.object(

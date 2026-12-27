@@ -96,6 +96,11 @@ class WindowTestCase(VaultTestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
+        # Never on the desktop of whoever runs the tests.
+        patcher = patch.object(app_module, "notify")
+        self.notified = patcher.start()
+        self.addCleanup(patcher.stop)
+
     def window(self, **options):
         """Show a window for ``vault_dir``."""
         window = MainWindow(self.vault_dir, **options)
@@ -111,6 +116,10 @@ class WindowTestCase(VaultTestCase):
             window.task.wait()
         if window._targets is not None:
             window._targets.wait()
+        round_task = window._background._task
+        window._background.close(quickly=True)
+        if round_task is not None:
+            round_task.wait()
         window._quitting = True
         window.close()
         window.deleteLater()

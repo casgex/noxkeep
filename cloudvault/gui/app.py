@@ -11,6 +11,7 @@ import stat
 import sys
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable
 
@@ -31,6 +32,7 @@ from cloudvault._text import (
     delete_question,
     escape_text,
 )
+from cloudvault import automatic
 from cloudvault.accounts import (
     GOOGLE,
     ONEDRIVE,
@@ -38,6 +40,7 @@ from cloudvault.accounts import (
     SignIn,
     can_renew,
 )
+from cloudvault.container import is_reliable
 from cloudvault.control import Control
 from cloudvault.errors import (
     AccessEndedError,
@@ -45,11 +48,14 @@ from cloudvault.errors import (
     UnsafePathError,
     VaultError,
 )
+from cloudvault.gui.automatic import AutomaticPage
+from cloudvault.gui.background import Background
 from cloudvault.gui.clipboard import CopyState, SecretClipboard
 from cloudvault.gui.connect import ConnectPage
 from cloudvault.gui.files import FilesPage
 from cloudvault.gui.folder import FolderDialog
 from cloudvault.gui.menu import MenuError, add_entry, remove_entry
+from cloudvault.gui.notify import notify
 from cloudvault.gui.start import (
     CodePage,
     RevealPage,
@@ -58,7 +64,12 @@ from cloudvault.gui.start import (
     UnlockPage,
 )
 from cloudvault.gui.task import Task, rclone_targets
-from cloudvault.gui.text import describe_error, summary
+from cloudvault.gui.text import (
+    automatic_rows,
+    automatic_status,
+    describe_error,
+    summary,
+)
 from cloudvault.gui.transfer import (
     ProgressPage,
     RestorePage,
@@ -152,6 +163,24 @@ def _clear_marker(folder: Path) -> None:
         pass
 
 
+# After closing, the files of an unfinished part are deleted in the cloud
+# for so long. What is left is encrypted and does no harm.
+_TIDY_SECONDS = 10
+_STILL_UPLOADING = "Automatic uploads go on while the vault is locked."
+
+
+def _after(
+    wait: Callable[[Control], None], work: Callable[[Control], Any]
+) -> Callable[[Control], Any]:
+    """Return ``work`` that first waits for the automatic uploads."""
+
+    def run(control: Control) -> Any:
+        wait(control)
+        return work(control)
+
+    return run
+
+
 def _look_at_access(
     work: Callable[[Control], Any], target: str
 ) -> Callable[[Control], Any]:
@@ -220,6 +249,8 @@ class MainWindow(QMainWindow):
         self._last_use = _now()
         self._closing = False
         self._quitting = False
+        # Whether only an automatic upload keeps the program from ending.
+        self._ending = False
         self._creating = False
         self._too_late = False
         # The last result, and the one that a lock took off the screen.
@@ -233,6 +264,13 @@ class MainWindow(QMainWindow):
         self._sign_in: SignIn | None = None
         # Whether to lock as soon as the sign-in has ended.
         self._lock_next = False
+        # Problems that were only shown in the window.
+        self._not_sent: set[str] = set()
+        self._background = Background(self)
+        self._background.changed.connect(self._show_background)
+        self._background.listed.connect(self._listed)
+        self._background.attention.connect(self._call_user)
+        self._background.ended.connect(self._background_ended)
         self._clipboard = SecretClipboard(self)
         self._clipboard.changed.connect(self._copy_changed)
         self._stack = QStackedWidget()
@@ -271,7 +309,10 @@ class MainWindow(QMainWindow):
         if _has_vault(self.folder):
             page = UnlockPage(self.folder)
             page.unlock_wanted.connect(self.unlock)
-            page.show_note(self._missed)
+            notes = [self._missed] if self._missed else []
+            if self._background.active:
+                notes.append(_STILL_UPLOADING)
+            page.show_note("\n".join(notes))
         else:
             page = StartPage(self.folder)
             page.create_chosen.connect(lambda: self.show_setup(False))
@@ -281,6 +322,8 @@ class MainWindow(QMainWindow):
 
     def use_folder(self, folder: Path) -> None:
         """Use another vault folder until the program ends."""
+        if Path(folder) != self.folder:
+            self._background.close()
         self.folder = Path(folder)
         self._missed = ""
         self.show_start()
@@ -383,7 +426,9 @@ class MainWindow(QMainWindow):
             page.lock_wanted.connect(self.lock)
             page.code_wanted.connect(self.show_reveal)
             page.warnings_wanted.connect(self.show_warnings)
+            page.automatic_wanted.connect(self.show_automatic)
             self._files = page
+            self._show_background()
         self._show(self._files)
 
     def show_warnings(self) -> None:
@@ -489,6 +534,129 @@ class MainWindow(QMainWindow):
         page.done_wanted.connect(self.refresh if refresh else self.show_files)
         self._show(page)
 
+    # -- automatic uploads ------------------------------------------------
+
+    def show_automatic(self) -> None:
+        """Show which folders are uploaded automatically."""
+        if self.task is not None or self.vault is None:
+            return
+        if not self._is_known():
+            return
+        page = AutomaticPage()
+        page.back_wanted.connect(self.show_files)
+        page.add_wanted.connect(self.add_automatic)
+        page.remove_wanted.connect(
+            lambda folder: self._change_automatic(
+                automatic.remove(self._background.settings, folder)
+            )
+        )
+        page.every_chosen.connect(
+            lambda minutes: self._change_automatic(
+                replace(self._background.settings, every=minutes)
+            )
+        )
+        page.anyway_wanted.connect(self._background.allow)
+        page.now_wanted.connect(self._background.start_now)
+        page.details_wanted.connect(self._show_automatic_details)
+        self._form = None
+        self._show(page)
+        page.show_error(self._background.settings_error)
+        self._show_background()
+
+    def add_automatic(self, folder: Path) -> None:
+        """Upload ``folder`` automatically from now on."""
+        if self.vault is None or self.entries is None:
+            return
+        settings = self._background.settings
+        try:
+            folder = automatic.check_new(folder, settings, self.folder)
+            if not is_reliable(folder):
+                raise ValueError(
+                    "changes of files cannot be recognised on this disk"
+                )
+        except (ValueError, OSError) as exc:
+            self.page.show_error(f"{describe_error(exc)}.")
+            return
+
+        def add() -> None:
+            self._change_automatic(automatic.add(settings, folder))
+
+        listing = Listing(self.entries, self.folders)
+        if folder.name in _names_in(listing, ""):
+            self._ask(
+                f'"{escape_text(folder.name)}" is already in the vault. '
+                "Files with the same name are replaced.",
+                "Add",
+                add,
+            )
+        else:
+            add()
+
+    def _change_automatic(self, settings: automatic.Settings) -> None:
+        """Store other settings for the automatic uploads."""
+        if self.vault is None:
+            return
+        try:
+            self._background.change(settings)
+        except (OSError, VaultError) as exc:
+            text = describe_error(exc)
+        else:
+            text = ""
+        if isinstance(self.page, AutomaticPage):
+            self.page.show_error(text)
+            self._show_background()
+
+    def _show_automatic_details(self) -> None:
+        """Show which files could not be uploaded, and why."""
+        lines = _details(None, self._background.warnings)
+        for item in self._background.results.values():
+            lines += _details(item.report, [])
+        page = ResultPage("Automatic uploads", "", "", lines)
+        page.done_wanted.connect(self.show_automatic)
+        self._show(page)
+
+    def _show_background(self) -> None:
+        """Show how the automatic uploads are going."""
+        if self._files is not None:
+            self._files.show_automatic(
+                automatic_status(self._background, here=False)
+            )
+        if isinstance(self.page, AutomaticPage):
+            page = self.page
+            page.set_folders(automatic_rows(self._background))
+            page.set_every(self._background.settings.every)
+            page.set_running(self._background.busy)
+            page.show_status(automatic_status(self._background, here=True))
+            page.set_details(
+                bool(self._background.warnings)
+                or any(
+                    item.report is not None
+                    and (item.report.failed or item.report.skipped)
+                    for item in self._background.results.values()
+                )
+            )
+
+    def _listed(self, listing: Listing) -> None:
+        """Show what an automatic upload has put into the vault."""
+        if self.vault is None or self._files is None:
+            return
+        self.entries = listing.files
+        self.folders = listing.folders
+        self._files.show_error("")
+        self._files.update_files(listing.files, listing.folders)
+
+    def _call_user(self, text: str) -> None:
+        """Tell the user about a problem, also outside the window."""
+        if not self.isActiveWindow() or self.vault is None:
+            notify(text)
+        else:
+            self._not_sent.add(text)
+
+    def _background_ended(self) -> None:
+        """Go on with closing after the automatic uploads stopped."""
+        if self._ending and not self._background.busy:
+            self._end()
+
     # -- tasks ------------------------------------------------------------
 
     def _start(
@@ -496,8 +664,13 @@ class MainWindow(QMainWindow):
         title: str,
         work: Callable[[Control], Any],
         done: Callable[[Task], None],
+        *,
+        alone: bool = True,
     ) -> None:
-        """Do ``work`` in a second thread; show progress if ``title``."""
+        """Do ``work`` in a second thread; show progress if ``title``.
+
+        ``alone`` stops the automatic uploads until it has ended.
+        """
         if self.task is not None or self._quitting:
             return
 
@@ -519,6 +692,8 @@ class MainWindow(QMainWindow):
             # A refused operation keeps the warnings of the one before.
             self.vault.warnings = []
             work = _look_at_access(work, self.vault.remote.target)
+            if alone:
+                work = _after(self._background.hold(), work)
         self.task = Task(work, finished, self)
         self._progress_timer.start()
         self.task.start()
@@ -526,6 +701,7 @@ class MainWindow(QMainWindow):
     def _finished(self, task: Task, done: Callable[[Task], None]) -> None:
         """Go on after a task, or end the program if that is wanted."""
         self.task = None
+        self._background.release()
         if (
             self._sign_in is not None
             and self.vault is not None
@@ -762,7 +938,7 @@ class MainWindow(QMainWindow):
                 page.show_copied(self._clipboard.state)  # The last copy.
 
         page.set_busy(True)
-        self._start("", work, done)
+        self._start("", work, done, alone=False)
 
     def refresh(self) -> None:
         """Read the list of files from the cloud."""
@@ -776,9 +952,12 @@ class MainWindow(QMainWindow):
             self._files.set_warnings(self._warnings)
             if task.error is not None:
                 self._files.show_error(describe_error(task.error))
+                # It goes on trying, for example until there is a network.
+                self._background.open(vault, works=False)
                 self._offer_renewal(task.error, self.refresh, self.show_files)
                 return
             self._set_listing(task.result)
+            self._background.open(vault)
 
         self._start(
             "Reading your vault",
@@ -951,7 +1130,8 @@ class MainWindow(QMainWindow):
             else:
                 finished()
         elif isinstance(error, CancelledError):
-            report = error.report
+            # There is none if it still waited for an automatic upload.
+            report = error.report or Report([], [], [])
             if upload:
                 text = "Nothing in your vault was changed."
             else:
@@ -1004,6 +1184,12 @@ class MainWindow(QMainWindow):
         ):
             # It has no file names. The user may not have seen it.
             self._missed = self._outcome
+        if not self._background.active:
+            self._background.close()
+        # Nobody may have been there to see these in the window.
+        for text in self._not_sent & set(self._background.problems.values()):
+            notify(text)
+        self._not_sent.clear()
         self._forget()
         self._files = None
         self._form = None
@@ -1071,6 +1257,10 @@ class MainWindow(QMainWindow):
         """Close at once, or ask if something would be interrupted."""
         if self._quitting:
             event.accept()
+        elif self._ending and self._background.busy:
+            # The user is not patient, so do not tidy up in the cloud.
+            self._background.close(quickly=True)
+            event.ignore()
         elif self.task is not None:
             event.ignore()
             if (
@@ -1101,6 +1291,18 @@ class MainWindow(QMainWindow):
             )
         else:
             event.accept()
+        if event.isAccepted() and not self._quitting:
+            self._background.close()
+            if self._background.busy:
+                # It ends in some seconds, and then closes the window.
+                self._ending = True
+                self._forget()
+                self.hide()
+                QTimer.singleShot(
+                    _TIDY_SECONDS * 1000,
+                    lambda: self._background.close(quickly=True),
+                )
+                event.ignore()
         if event.isAccepted():
             self._forget()
 
@@ -1142,6 +1344,7 @@ class MainWindow(QMainWindow):
     def quit(self) -> None:
         """End the program without asking, after stopping the task."""
         self._quitting = True
+        self._background.close(quickly=True)
         if self.task is None:
             # Later, because Qt ignores it before the event loop runs.
             QTimer.singleShot(0, self._end)
@@ -1164,6 +1367,9 @@ class MainWindow(QMainWindow):
     def _end(self) -> None:
         """Close the window and end the program."""
         self._forget()
+        if self._background.busy:
+            self._ending = True
+            return
         self.close()
         QApplication.quit()
 

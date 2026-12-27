@@ -12,7 +12,7 @@ import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Iterable, Iterator
+from typing import Any, Callable, Collection, Iterable, Iterator
 
 from cloudvault._files import (
     TEMP_PREFIX,
@@ -26,6 +26,7 @@ from cloudvault.container import (
     decrypt_file,
     encrypted_size,
     encrypt_file_observed,
+    is_reliable,
     max_encrypted_size,
     read_metadata,
 )
@@ -34,11 +35,13 @@ from cloudvault.errors import (
     AccessEndedError,
     CancelledError,
     FormatError,
+    ManyChangesError,
     RemoteError,
     RemoteNotFoundError,
     SourceChangedError,
     TamperedError,
     UnsafePathError,
+    VaultBusyError,
     VaultError,
     VaultStateError,
 )
@@ -73,6 +76,14 @@ _HEX_DIGITS = frozenset("0123456789abcdef")
 _TEMP_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_")
 _INDEX_RE = re.compile(r"([0-9]{12})\.cvlt")
 _DAY_NS = 86_400 * 1_000_000_000
+# An automatic upload saves what it has sent after this time.
+_PART_SECONDS = 300
+# When so many files have changed, they may have been damaged.
+_MANY_LEAST = 20
+_MANY_SHARE = 4
+_MANY_ALWAYS = 500
+# So many files in a row may be refused by a cloud that answers.
+_REFUSED_IN_ROW = 10
 
 
 @dataclass
@@ -87,6 +98,24 @@ class Report:
     folders: list[str] = field(default_factory=list)
     # Why a restore could not go on, if the access to the cloud ended.
     access_ended: AccessEndedError | None = None
+    # Whether an automatic upload has more files to send.
+    more: bool = False
+    # How many files the cloud did not take, although it answers.
+    refused: int = 0
+    # Whether an automatic upload ended early because of these.
+    stopped: bool = False
+
+
+@dataclass(frozen=True)
+class _Automatic:
+    """What is different in an upload that nobody looks at."""
+
+    # Stored names that this upload has already dealt with.
+    leave: Collection[str]
+    # Whether the user agreed that many files are replaced.
+    many: bool
+    # Stored names to try last, because the cloud refused them before.
+    last: Collection[str]
 
 
 @dataclass(frozen=True)
@@ -210,6 +239,38 @@ class Vault:
                 sources, stored_as, into, again, ctl
             )
 
+    def upload_part(
+        self,
+        source: Path,
+        *,
+        leave: Collection[str] = (),
+        many: bool = False,
+        last: Collection[str] = (),
+        control: Control | None = None,
+    ) -> Report:
+        """Upload changes in ``source`` for some minutes and save them.
+
+        For uploads that nobody looks at. If ``more`` is set in the report,
+        call it again, with the stored names of all reports so far in
+        ``leave``. ``ManyChangesError`` means that nothing was sent because
+        too many files have changed; ``many`` allows it. The files in
+        ``last`` are tried after all others.
+        """
+        with self._locked(control) as ctl:
+            return self._upload_locked(
+                [Path(source)], None, None, False, ctl,
+                _Automatic(frozenset(leave), many, frozenset(last)),
+            )
+
+    def another(self) -> "Vault":
+        """Return the same vault for use in another thread."""
+        return Vault(
+            self.folder,
+            Remote(self.remote.target),
+            self.master_key,
+            self.vault_id,
+        )
+
     def delete(
         self,
         entries: Iterable[IndexEntry],
@@ -275,7 +336,7 @@ class Vault:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
-                raise VaultStateError(
+                raise VaultBusyError(
                     "the vault is in use by another command"
                 ) from exc
             # Only the holder of the lock may touch ``remote.control``.
@@ -322,6 +383,7 @@ class Vault:
         into: str | None,
         again: bool,
         ctl: Control,
+        automatic: _Automatic | None = None,
     ) -> Report:
         """Upload inside the lock."""
         ctl.step("reading")
@@ -386,6 +448,20 @@ class Vault:
                     )
                 )
         candidates = kept
+        record = self._usable_record()
+        broken = set(broken_paths)
+        # Files that are looked at for damage, also right before the end.
+        checked: list[tuple[Path, str]] = []
+        if automatic is not None:
+            candidates, unsure = _split_reliable(candidates, ctl)
+            skipped += unsure
+            if not automatic.many:
+                checked = candidates
+                _check_changes(checked, index, broken, record, ctl)
+            candidates = [
+                item for item in candidates if item[1] not in automatic.leave
+            ]
+            candidates.sort(key=lambda item: item[1] in automatic.last)
         planned_sizes: list[int] = []
         for src_path, _stored in candidates:
             ctl.check()
@@ -394,17 +470,28 @@ class Vault:
             except OSError:
                 planned_sizes.append(0)
         ctl.plan(len(candidates), sum(planned_sizes))
-        record = self._usable_record()
-        broken = set(broken_paths)
+        more = False
+        part_ends = time.monotonic() + _PART_SECONDS
         work = self.folder / "work"
         new_files = dict(index.files)
         done: list[str] = []
         unchanged: list[str] = []
         new_rows: dict[str, tuple[int, int, int, int]] = {}
         sent_ids: list[str] = []
+        # Objects that the cloud refused, which may be there in part.
+        refused: list[str] = []
+        in_row = 0
+        stopped = False
         sending_index = False
         try:
             for counter, (src_path, stored) in enumerate(candidates):
+                if (
+                    automatic is not None
+                    and done
+                    and time.monotonic() >= part_ends
+                ):
+                    more = True
+                    break
                 planned = planned_sizes[counter]
                 ctl.start_file(stored, planned)
                 if not again and _is_unchanged(
@@ -454,12 +541,22 @@ class Vault:
                     self.remote.upload(
                         local, f"objects/{new_id}.cvlt"
                     )
-                except BaseException:
+                except BaseException as exc:
                     try:
                         os.unlink(local)
                     except OSError:
                         pass
-                    raise
+                    if automatic is None or not self._still_answers(exc):
+                        raise
+                    refused.append(new_id)
+                    failed.append((stored, _reason(exc)))
+                    ctl.finish_file()
+                    in_row += 1
+                    if in_row >= _REFUSED_IN_ROW:
+                        stopped = True
+                        break
+                    continue
+                in_row = 0
                 ctl.finish_file()
                 row = _record_row(observed, started_ns)
                 if row is not None:
@@ -478,7 +575,13 @@ class Vault:
             if not done:
                 self._add_broken_warnings(broken_paths, done)
                 ctl.commit()
-                return Report(done, skipped, failed, unchanged)
+                self._delete_refused(refused, ctl)
+                return Report(
+                    done, skipped, failed, unchanged,
+                    refused=len(refused), stopped=stopped,
+                )
+            # Something may have begun to damage files in the meantime.
+            _check_changes(checked, index, broken, record, ctl)
 
             def begun() -> None:
                 nonlocal sending_index
@@ -488,16 +591,51 @@ class Vault:
                 newest, new_files, index.folders,
                 record | new_rows, ctl, begun,
             )
-            self._cleanup_after_upload(index, new_index, done, ctl)
+            self._cleanup_after_upload(
+                index, new_index, done, ctl, together=automatic is not None
+            )
+            self._delete_refused(refused, ctl)
             self._add_broken_warnings(broken_paths, done)
         except BaseException:
             try:
                 ctl.clean_up()
             finally:
-                if not sending_index:
+                if not sending_index and automatic is not None:
+                    self._delete_together(sent_ids, ctl)
+                elif not sending_index:
                     self._delete_sent(sent_ids, ctl)
             raise
-        return Report(done, skipped, failed, unchanged)
+        return Report(
+            done, skipped, failed, unchanged,
+            more=more, refused=len(refused), stopped=stopped,
+        )
+
+    def _still_answers(self, exc: BaseException) -> bool:
+        """Return whether only one file was refused, not everything."""
+        if not isinstance(exc, RemoteError) or isinstance(
+            exc, AccessEndedError
+        ):
+            return False
+        try:
+            return bool(self.remote.names("index"))
+        except RemoteError:
+            return False
+
+    def _delete_refused(self, object_ids: list[str], ctl: Control) -> None:
+        """Delete what may be left of files that the cloud refused."""
+        if object_ids:
+            ctl.start_deleting()
+            self._delete_together(object_ids, ctl)
+
+    def _delete_together(self, object_ids: list[str], ctl: Control) -> None:
+        """Delete the objects of an unfinished upload with one call."""
+        left, reason = self._delete_objects(object_ids, ctl)
+        if left:
+            self.warnings.append(
+                f"up to {left} encrypted files of an upload that did not "
+                "finish are left in the cloud; they take space but do no "
+                f"harm: {reason}"
+            )
 
     def _refuse_unknown_indexes(self, newest: _NewestIndex) -> None:
         """Stop if a newer index is unreadable and not from here."""
@@ -722,11 +860,32 @@ class Vault:
         """Delete the objects that the new index no longer needs."""
         ctl.start_deleting()
         needed = {e.object_id for e in new_index.files.values()}
-        names = sorted(
-            f"{e.object_id}.cvlt"
-            for e in old_index.files.values()
-            if e.object_id not in needed
+        left, reason = self._delete_objects(
+            [
+                e.object_id
+                for e in old_index.files.values()
+                if e.object_id not in needed
+            ],
+            ctl,
         )
+        if left:
+            self.warnings.append(
+                f"up to {left} encrypted files of the "
+                "deleted ones are left in the cloud; no list names them "
+                f"any more: {reason}"
+            )
+            # The next change deletes the old indexes too.
+            return
+        self._delete_old_indexes(old_index, new_index, ctl)
+
+    def _delete_objects(
+        self, object_ids: Iterable[str], ctl: Control
+    ) -> tuple[int, str]:
+        """Delete objects with one call of rclone.
+
+        Returns how many may be left, and why.
+        """
+        names = sorted(f"{object_id}.cvlt" for object_id in object_ids)
         deleted = 0
         reason = ""
 
@@ -745,15 +904,7 @@ class Vault:
             reason = _reason(exc)
         if ctl.clean_up_skipped:
             reason = "skipped"
-        if reason and deleted < len(names):
-            self.warnings.append(
-                f"up to {len(names) - deleted} encrypted files of the "
-                "deleted ones are left in the cloud; no list names them "
-                f"any more: {reason}"
-            )
-            # The next change deletes the old indexes too.
-            return
-        self._delete_old_indexes(old_index, new_index, ctl)
+        return (len(names) - deleted if reason else 0), reason
 
     def _check_source(
         self, source: Path, stored_as: str | None, into: str | None
@@ -834,16 +985,26 @@ class Vault:
         new_index: Index,
         done: list[str],
         ctl: Control,
+        *,
+        together: bool = False,
     ) -> None:
-        """Delete replaced objects and old indexes, warning on errors."""
+        """Delete replaced objects and old indexes, warning on errors.
+
+        ``together`` deletes the objects with one call of rclone.
+        """
         ctl.start_deleting()
         new_objects = {e.object_id for e in new_index.files.values()}
         replaced = []
         for stored in done:
             old = old_index.files.get(stored)
             if old is not None and old.object_id not in new_objects:
-                replaced.append(f"objects/{old.object_id}.cvlt")
-        left, reason = self._delete_all(replaced, ctl)
+                replaced.append(old.object_id)
+        if together:
+            left, reason = self._delete_objects(replaced, ctl)
+        else:
+            left, reason = self._delete_all(
+                [f"objects/{object_id}.cvlt" for object_id in replaced], ctl
+            )
         if left:
             self.warnings.append(
                 f"failed to delete up to {left} replaced files in the "
@@ -1819,6 +1980,64 @@ def _is_unchanged(
     return entry.size == info.st_size and entry.mtime_ns == info.st_mtime_ns
 
 
+def _split_reliable(
+    candidates: list[tuple[Path, str]], ctl: Control
+) -> tuple[list[tuple[Path, str]], list[tuple[str, str]]]:
+    """Take out files that would be sent again by every upload."""
+    known: dict[int, bool] = {}
+    kept: list[tuple[Path, str]] = []
+    skipped: list[tuple[str, str]] = []
+    for source, stored in candidates:
+        ctl.check()
+        try:
+            device = os.lstat(source).st_dev
+        except OSError:
+            # The upload itself tells why.
+            kept.append((source, stored))
+            continue
+        if device not in known:
+            known[device] = is_reliable(source.parent)
+        if known[device]:
+            kept.append((source, stored))
+        else:
+            skipped.append((stored, "changes cannot be recognised there"))
+    return kept, skipped
+
+
+def _check_changes(
+    candidates: list[tuple[Path, str]],
+    index: Index,
+    missing: set[str],
+    record: dict[str, tuple[int, int, int, int]],
+    ctl: Control,
+) -> None:
+    """Raise if so many files changed that they may be damaged."""
+    changed = 0
+    known = 0
+    for source, stored in candidates:
+        ctl.check()
+        entry = index.files.get(stored)
+        if entry is None or stored in missing:
+            continue
+        info = _lstat_or_none(source)
+        if info is None:
+            continue  # Deleted in the meantime.
+        known += 1
+        if _is_unchanged(source, entry, missing, record):
+            continue
+        if entry.object_id not in record:
+            # Not known here, for example on a new computer.
+            if (info.st_size, info.st_mtime_ns) == (
+                entry.size, entry.mtime_ns
+            ):
+                continue
+        changed += 1
+    if changed >= _MANY_LEAST and (
+        changed * _MANY_SHARE >= known or changed >= _MANY_ALWAYS
+    ):
+        raise ManyChangesError(changed, known)
+
+
 def _reject_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     """Build a dict, rejecting duplicate JSON object fields."""
     result: dict[str, Any] = {}
@@ -2125,6 +2344,14 @@ def _stat_or_none(path: Path) -> Any:
     """Return ``os.stat(path)``, or ``None`` if it cannot be statted."""
     try:
         return os.stat(path)
+    except OSError:
+        return None
+
+
+def _lstat_or_none(path: Path) -> Any:
+    """Return ``os.lstat(path)``, or ``None`` if that does not work."""
+    try:
+        return os.lstat(path)
     except OSError:
         return None
 

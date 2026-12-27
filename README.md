@@ -17,6 +17,7 @@ CloudVault has a window and a few terminal commands, and runs on Linux only for 
 
 - Encrypts the contents, names and folders of your files before they leave your computer.
 - Leaves out files that have not changed since the last upload, when it can be sure.
+- Uploads the folders you choose by itself while its window is open.
 - Restores single files, folders or everything.
 - Warns when files are missing in the cloud, and refuses changed or swapped files when you restore them.
 - Connects Google Drive and OneDrive from the window. The transfer is done by [rclone](https://rclone.org/).
@@ -64,7 +65,7 @@ Do you have a vault already? Do steps 1 to 3, then [open it with the recovery co
 | Sets up rclone for Google Drive and OneDrive. | Sign in to your cloud in the browser, and agree there. |
 | Shows you each step of making a Google ID. | Make that ID at Google. Only for Google Drive, and only once. |
 | Makes the recovery code. | Choose a passphrase, write the recovery code on paper, and keep both safe. **Nobody can reset them.** |
-| Finds out which files are new or changed when you upload. | Start each upload yourself. There are no automatic uploads yet. |
+| Finds out which files are new or changed, and can upload chosen folders by itself. | Choose these folders, and keep the window open. |
 | Checks every file when it restores it. | Keep your own files too. The vault must not be the only copy. |
 
 CloudVault never sees the password of your cloud account.
@@ -152,6 +153,7 @@ On the website of your cloud, you see a folder `cloudvault` with two folders in 
 ## Everyday use
 
 - **Upload:** drag files or folders into the window. To put them into a folder of the vault, drop them on it. Close databases and virtual machines first.
+- **Automatic uploads:** press **Automatic uploads…** and add folders. New and changed files are uploaded after you unlock the vault and then every hour, as long as the window is open. [Details](docs/usage.md#automatic-uploads)
 - **Restore:** select files or folders and press **Restore selected…**, or press **Restore all…**
 - **New folder:** right-click in the list, or press **New folder…**
 - **Delete:** select files or folders and press **Delete…** The files on your computer stay.

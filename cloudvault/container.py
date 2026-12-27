@@ -232,6 +232,18 @@ def _settle(fd: int) -> bool:
     return True
 
 
+def is_reliable(folder: Path) -> bool:
+    """Return whether changes of files in ``folder`` can be recognised."""
+    try:
+        fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    except OSError:
+        return False
+    try:
+        return _file_system(fd) in _RELIABLE_FILE_SYSTEMS
+    finally:
+        os.close(fd)
+
+
 def _file_system(fd: int) -> str | None:
     """Return the type of the mount holding the open file ``fd``."""
     try:

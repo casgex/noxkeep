@@ -10,7 +10,7 @@ from PySide6.QtCore import QObject, Signal
 from cloudvault.control import Control, Progress
 
 
-def _forget_frames(exc: BaseException | None) -> None:
+def forget_frames(exc: BaseException | None) -> None:
     """Drop the tracebacks: their frames hold passphrases and keys."""
     seen: set[int] = set()
     todo = [exc]
@@ -60,6 +60,10 @@ class Task(QObject):
         """Start the thread."""
         self._thread.start()
 
+    def is_running(self) -> bool:
+        """Return whether the thread still works; for any thread."""
+        return self._thread.is_alive()
+
     def wait(self) -> None:
         """Wait until the thread has ended."""
         if self._thread.ident is not None:
@@ -85,7 +89,7 @@ class Task(QObject):
         try:
             self.result = work(self.control)
         except BaseException as exc:
-            _forget_frames(exc)
+            forget_frames(exc)
             self.error = exc
         del work
         try:

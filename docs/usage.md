@@ -2,7 +2,7 @@
 
 The details of using CloudVault. Start with [Set up CloudVault](../README.md#set-up-cloudvault) in the README.
 
-[Passphrase and recovery code](#passphrase-and-recovery-code) · [The window](#the-window) · [Uploads](#uploads) · [Folders](#folders) · [Delete files](#delete-files) · [Commands](#commands) · [OneDrive](#onedrive) · [Google Drive](#google-drive) · [Other clouds](#other-clouds) · [Sign in again](#sign-in-again) · [On a new computer](#on-a-new-computer) · [How it protects files](#how-it-protects-files) · [Good to know](#good-to-know)
+[Passphrase and recovery code](#passphrase-and-recovery-code) · [The window](#the-window) · [Uploads](#uploads) · [Automatic uploads](#automatic-uploads) · [Folders](#folders) · [Delete files](#delete-files) · [Commands](#commands) · [OneDrive](#onedrive) · [Google Drive](#google-drive) · [Other clouds](#other-clouds) · [Sign in again](#sign-in-again) · [On a new computer](#on-a-new-computer) · [How it protects files](#how-it-protects-files) · [Good to know](#good-to-know)
 
 ## Passphrase and recovery code
 
@@ -22,7 +22,7 @@ How to install and open it: [Set up CloudVault](../README.md#set-up-cloudvault).
 - A file or folder with a name that is already in that place replaces or updates that one, even if it comes from another place. The upload screen shows this before it starts.
 - To restore, select files or folders. A selected folder is restored as a whole, also the files that a search hides. Existing files are only replaced if you tick the box.
 - To delete, select files or folders and press Delete…, see [Delete files](#delete-files).
-- The window locks after 10 minutes without use, but not while it works for you. Lock the screen of your computer too when you leave it.
+- The window locks after 10 minutes without use, but not while it works for you. [Automatic uploads](#automatic-uploads) go on while it is locked. Lock the screen of your computer too when you leave it.
 - Stop cleaning up, near the end of an upload or of deleting, only leaves old encrypted files in the cloud. They take space but do no harm.
 - After making a vault, write the 25 words of the recovery code on paper. The window asks for two of them. If you close the window before that, it shows the code again when you unlock. Make sure nobody sees your screen, also not through screen sharing.
 - "Recovery code…" shows the 25 words again after you type your passphrase, also for vaults made with an older version.
@@ -46,6 +46,25 @@ Tested with PySide6 6.11 on Fedora with KDE.
 - Only one computer at a time may upload, delete or make folders.
 - Links and empty folders are not stored when you upload. You can [make empty folders](#folders) in the vault itself.
 - Close databases and virtual machines before encrypting. Files changed through a memory mapping are not safe.
+
+## Automatic uploads
+
+Press **Automatic uploads…** in the window and add the folders, for example your documents. Each folder goes to the top of the vault under its own name.
+
+- CloudVault uploads new and changed files after you unlock the vault, and then every hour. You can also choose every 15 minutes or once a day. If nothing changed, nothing is sent.
+- This only works while CloudVault is open. You can minimise the window.
+- Files that you delete on this computer stay in the vault. Delete them there too if you do not want them any more. The other way round, a file that you delete only in the vault comes back with the next upload while it is still in a chosen folder.
+- **When the window locks, the uploads go on.** The window hides your files, but the key of the vault stays in the memory of the computer until you close CloudVault. If an upload is running then, this takes some seconds more. Without automatic uploads, locking forgets the key too.
+- Your passphrase is never saved. You type it once each time you open CloudVault.
+- **There are no old versions.** If a virus or a mistake damages your files, the damaged ones would replace the good copies in the vault. So CloudVault stops and asks you first when at least 20 files of a folder that are in the vault have changed, and these are a quarter of them or more, or at least 500. Look at your files before you press **Upload anyway**, which counts once. It cannot notice a few damaged files, so do not keep your only copies in the vault.
+- A large upload is saved in the vault about every 5 minutes. If it is interrupted, only the last minutes are sent again.
+- If you upload, restore or change something yourself, the automatic upload stops and goes on a minute later. A file that was being sent starts again.
+- If the cloud refuses a file, for example because it is full, the other files are still uploaded. **Details…** has the reason.
+- Without a network, CloudVault tries again every 15 minutes.
+- A message on the desktop appears only if CloudVault needs you: many files have changed, the sign-in has ended, nothing worked for a day, the cloud has refused files for a day, or there is a problem with the vault.
+- Folders on network drives and most USB sticks cannot be chosen, because CloudVault cannot recognise there which files have changed. The same files inside a chosen folder are left out and listed under **Details…**
+- Use automatic uploads on one computer only.
+- The list of folders is in the file `automatic.json` in the vault folder on this computer. It is not encrypted and never leaves the computer.
 
 ## Folders
 

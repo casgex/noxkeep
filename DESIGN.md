@@ -97,6 +97,8 @@ API:
 - `RemoteError(VaultError)`: rclone is missing, failed, or did not do what it reported.
 - `RemoteNotFoundError(RemoteError)`: the requested file does not exist in the cloud.
 - `AccessEndedError(RemoteError)`: the sign-in to a cloud account has ended; `account` is its name in rclone.
+- `VaultBusyError(VaultStateError)`: another operation has the lock of the vault.
+- `ManyChangesError(VaultError)`: an automatic upload found too many changed files; `changed` and `known` are the numbers.
 - `VaultStateError(VaultError)`: the vault folder is missing, incomplete, damaged, already exists or is in use, or the vault was changed by another computer.
 - `CancelledError(Exception)`: the user cancelled. Not a `VaultError`, so it is never taken for the failure of one file. `report` is a `Report` of the files already restored, only for a restore, else `None`.
 
@@ -110,6 +112,7 @@ Vault folder on this computer (mode 0700, files 0600; default `~/.local/share/cl
 | `config.json` | `{"format":"cloudvault-config","version":1,"remote":str,"vault_id":<32 hex>}` |
 | `state.json` | `{"format":"cloudvault-state","version":1,"generation":int,"index_id":<32 hex>,"unfinished":[[int, <32 hex>], ...]}`: the newest index this computer has seen, and number and id of the indexes it began to send without finishing (the newest 1000). A lower generation is never written over a higher one |
 | `uploaded.json` | the record of uploaded files, see "Leaving out unchanged files"; missing until the first upload |
+| `automatic.json` | `{"format":"cloudvault-automatic","version":1,"every":int,"folders":[str, ...]}`: the folders for automatic uploads and the minutes between two rounds (15, 60 or 1440); missing until the first choice |
 | `lock` | locked with `fcntl.flock` (exclusive, not waiting) during every operation; if taken: `VaultStateError`. Made by the first operation |
 | `work/` | encrypted files on their way and, for a moment, the readable index. Emptied at the start of every operation, which is safe because the lock is held |
 
@@ -120,7 +123,7 @@ In the cloud, below the chosen rclone target:
 | `objects/<file id>.cvlt` | one encrypted file (stage 1 format); the name is its own random 16-byte file id as 32 lower-case hex digits |
 | `index/<generation>.cvlt` | the encrypted index; the generation is written with exactly 12 decimal digits |
 
-The key file, `config.json`, `state.json` and `uploaded.json` are never sent.
+The key file, `config.json`, `state.json`, `uploaded.json` and `automatic.json` are never sent.
 
 ### Transfer (`cloudvault/remote.py`)
 
@@ -211,6 +214,23 @@ Restore:
 5. Every `VaultError` and `OSError` of one file is reported as failed and the others go on. After three files in a row with a `RemoteError` other than `RemoteNotFoundError` the rest is not tried and reported as failed; the report is always returned.
 6. In every folder it writes to, leftover temporary files (name as above) are removed when they are regular files and their change time (`st_ctime`) is more than a day old: a file still being written has a recent one.
 
+### Automatic uploads (`cloudvault/automatic.py`)
+
+`Round` goes over the chosen folders once, each with `Vault.upload_part` until its report has no `more`. `Vault.another()` gives the round an object of its own for the second thread; it has the same key.
+
+`upload_part` is an upload with these differences:
+- A part ends after 5 minutes, once at least one file was sent, and then has its own new index. So an interruption loses only the part that was running. Files tried in earlier parts of the same round are given in `leave` and are not tried again.
+- If the cloud refuses a file but still answers, the file counts as failed and the others go on. After 10 refused files in a row, what was sent is saved, and the round goes on with the next folder. The next round tries the files that failed after all others, so that they block nothing. If the cloud does not answer, the part fails.
+- What a failed or cancelled part has sent is deleted with one call of rclone, so that nobody waits long for it.
+- Files on a file system where changes cannot be recognised (see "Leaving out unchanged files") are skipped with a reason, because they would be sent in every round.
+- Before anything is sent, and again right before the new index is sent, it counts the files of this folder that are in the vault and have changed. From 20 on, if they are a quarter of the known ones or more, or 500, it raises `ManyChangesError`. `many=True` allows it. The files are compared with `uploaded.json`; a file without a row there counts as changed only if its size or time differs from the index. New and missing files do not count. This is made for a virus that encrypts everything or a program that goes wrong. If the second look finds it, what was sent is deleted again and the vault stays as it was. It does not notice a few files, or many files changed slowly over several parts or rounds. What the user allows with "Upload anyway" counts for the next round only; after an error CloudVault asks again.
+
+Some file systems store the time of a change only in whole seconds, for example ext4 with very small inodes. Then no file gets a row in `uploaded.json`, and every round sends all files again. CloudVault does not notice this.
+
+A folder that is missing, a link or not usable is a problem of this folder only. An error of the cloud or of the vault ends the round.
+
+In the window, `background.py` starts a round after the vault was opened, then after the chosen time; the clock also runs while the computer sleeps. If reading failed, for example without a network, the round starts all the same and fails in the same way. After an error of the cloud it tries again in 15 minutes, while another program uses the vault every minute, and after any other error at the next normal time. Any task of the user on the vault cancels a running round, waits for its end in the thread of the task, and the round starts again a minute later. If the interrupted round had saved something, the next one reads the list of files again for the window. The window sends a message to the desktop only while it is not in use or locked, once for each problem, and never with a file or folder name, because other programs can read these messages. A problem that was only shown in the window is sent when the window locks. That nothing works, or that the cloud refuses files, is said after a day with at least three such rounds.
+
 ### Progress and Cancel (`cloudvault/control.py`)
 
 For a program that runs an operation in a second thread, such as a window. The commands do not use it.
@@ -251,6 +271,7 @@ Made with PySide6; the rest of CloudVault does not need it. `text.py` has the te
 Secrets:
 - The passphrase is never saved. The field is emptied when it is sent, except in the form for a new vault, which keeps its fields until the vault is made, so that a mistake can be corrected.
 - Locking drops the `Vault` with the key, the list of files and all screens. A finished task forgets its result at once, because Python can keep the task itself for a long time. The window locks with the button, when it closes, and after 10 minutes without a key press or mouse movement in it or its dialogs. The clock also runs while the computer sleeps, and it is checked before the first key press or movement after waking counts as use. The window never locks during a task; the 10 minutes begin again when the task ends.
+- With folders for automatic uploads, locking keeps the key in memory, because the uploads go on; the list of files and all screens are still dropped, only the chosen folders and warnings and the names of files that were left out or could not be uploaded stay, and the passphrase is needed to see them again. The unlock screen says so. Without such folders the key is dropped as before. Closing the window ends the uploads and drops the key; if an upload is running, the hidden program first deletes the files of the unfinished part in the cloud, for about 10 seconds. What is left stays in the cloud, takes space and does no harm.
 - Python cannot wipe memory: after locking, copies of the key, the passphrase and names can stay in freed memory, in swap or in a hibernation image until they are overwritten. While the vault is unlocked, every program of the same user can read the key.
 - If the lock takes the result of an upload or restore off the screen, the unlock screen shows its title and numbers, without names, until the next unlock. It also tells if the last upload or restore did not start.
 - After a vault is made, the window shows its recovery code and then asks for two of the words. The text cannot be selected. Until both are right, the empty file `recovery-code-not-confirmed` is in the vault folder; if the program ends before, the next unlock shows the code again. This gives nothing away: whoever has the vault folder and the passphrase has the key anyway. Whoever can write to the folder can make the next correct unlock show the code. While the file cannot be written, the window does not lock itself on the screen with the code, and closing it says where to see the code later, or that it will not be shown again if the key file is gone.

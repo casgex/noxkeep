@@ -1,12 +1,24 @@
 """Texts of the window. Nothing here needs Qt."""
 
+import time
+from pathlib import Path
+from typing import TYPE_CHECKING
+
 from cloudvault._text import count, escape_text
+from cloudvault.automatic import FolderResult
+from cloudvault.control import Progress
 from cloudvault.errors import (
+    AccessEndedError,
     CancelledError,
+    RemoteError,
     TamperedError,
+    VaultBusyError,
     VaultStateError,
 )
 from cloudvault.vault import Report
+
+if TYPE_CHECKING:
+    from cloudvault.gui.background import Background
 
 _STEPS = {
     "reading": "Reading the list of files",
@@ -53,3 +65,102 @@ def describe_error(exc: BaseException) -> str:
         lines = [text[:1].upper() + text[1:]]
     lines += getattr(exc, "__notes__", [])
     return "\n".join(escape_text(line) for line in lines)
+
+
+def _progress(latest: Progress | None) -> str:
+    """Return how far an automatic upload is, such as ``: 3 of 9 files``."""
+    if latest is None or not latest.files_total:
+        return ""
+    files = count(latest.files_total, "file", "files")
+    return f": {latest.files_done:,} of {files}"
+
+
+def _clock(moment: float) -> str:
+    """Return the time of day, with the date if it was not today."""
+    then = time.localtime(moment)
+    if then[:3] == time.localtime()[:3]:
+        return time.strftime("%H:%M", then)
+    return time.strftime("%Y-%m-%d %H:%M", then)
+
+
+def _folder_state(item: FolderResult | None) -> str:
+    """Return what came out of the last upload of a folder."""
+    if item is None:
+        return "Not uploaded yet"
+    if item.changes is not None:
+        return (
+            f"{item.changes.changed:,} of {item.changes.known:,} files "
+            "have changed. Are they all right?"
+        )
+    if item.problem:
+        return escape_text(item.problem)
+    if item.report is None or not (item.finished or item.report.stopped):
+        return "Not finished yet"
+    if item.report.failed:
+        files = count(len(item.report.failed), "file", "files")
+        return f"{files} could not be uploaded"
+    return "Up to date"
+
+
+def automatic_rows(
+    background: "Background",
+) -> list[tuple[Path, str, bool]]:
+    """Return folder, state and whether the user must allow the upload."""
+    running = background.running
+    rows = []
+    for folder in background.settings.folders:
+        item = background.results.get(folder)
+        if running is not None and running.folder == folder:
+            text = f"Uploading{_progress(running.latest)}"
+            rows.append((folder, text, False))
+        else:
+            asks = item is not None and item.changes is not None
+            rows.append((folder, _folder_state(item), asks))
+    return rows
+
+
+def automatic_status(background: "Background", *, here: bool) -> str:
+    """Return one line about the automatic uploads.
+
+    ``here`` is for the screen with the folders.
+    """
+    if background.settings_error:
+        text = "The automatic uploads do not work."
+        return text if here else f"{text} Open them to see why."
+    if not background.active:
+        return ""
+    if background.running is not None:
+        latest = background.running.latest
+        return f"Automatic upload{_progress(latest) or ' is running'}"
+    results = background.results.values()
+    if any(item.changes is not None for item in results):
+        text = "Many files have changed."
+        return (
+            f"{text} Check them before you upload them."
+            if here
+            else f"{text} Open the automatic uploads."
+        )
+    error = background.error
+    if isinstance(error, AccessEndedError):
+        return "The sign-in to your cloud has ended. Press Refresh."
+    if isinstance(error, VaultBusyError):
+        return "The vault is in use by another program. It is tried again."
+    if isinstance(error, RemoteError):
+        text = "The automatic upload did not work. It is tried again."
+        return f"{text}\n{describe_error(error)}" if here else text
+    if error is not None:
+        return describe_error(error)
+    if background.last_time is None:
+        if any(item.problem for item in results):
+            return "The automatic upload did not find your folders."
+        return ""
+    text = f"Last automatic upload: {_clock(background.last_time)}"
+    failed = sum(
+        len(item.report.failed)
+        for item in results
+        if item.report is not None
+    )
+    missing = sum(bool(item.problem) for item in results)
+    if failed or missing:
+        text += ", but not everything worked"
+    return text

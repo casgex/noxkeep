@@ -19,6 +19,7 @@ Tested with Python 3.14. The tests use local folders and stand-ins for Microsoft
 | `cloudvault/__init__.py` | Package marker with a short description. |
 | `cloudvault/gui/` | The window: `app.py` is the main window, the others are its screens and helpers. |
 | `cloudvault/accounts.py` | Connects a cloud account with rclone, or signs in to it again; used by the window. |
+| `cloudvault/automatic.py` | The folders for automatic uploads, and one round over them. |
 | `cloudvault/control.py` | Progress and Cancel, used by the window. |
 | `cloudvault/_text.py` | Makes names safe to show. |
 | `cloudvault/_files.py` | Low-level helpers for safe file replacement. |

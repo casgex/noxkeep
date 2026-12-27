@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Sequence
 
 from PySide6.QtCore import (
+    QItemSelection,
     QItemSelectionModel,
     QModelIndex,
     QPersistentModelIndex,
@@ -125,6 +126,7 @@ class FilesPage(QWidget):
     """Show the files in a vault, with search and restore actions."""
 
     upload_wanted = Signal()
+    automatic_wanted = Signal()
     sources_dropped = Signal(object)
     # Files to upload, which can be none yet, and the folder for them.
     upload_into_wanted = Signal(object, object)
@@ -218,6 +220,11 @@ class FilesPage(QWidget):
             "Upload…", "uploadButton", "cloud-upload"
         )
         self._upload_button.setDefault(True)
+        self._automatic_label = plain_label("", "automaticLabel")
+        self._automatic_button = button(
+            "Automatic uploads…", "automaticButton", "view-refresh"
+        )
+        self._automatic_button.setAutoDefault(False)
 
         layout = QVBoxLayout(self)
         layout.addLayout(top)
@@ -237,6 +244,10 @@ class FilesPage(QWidget):
         bottom.addWidget(self._restore_all_button)
         bottom.addWidget(self._upload_button)
         layout.addLayout(bottom)
+        last = QHBoxLayout()
+        last.addWidget(self._automatic_label, 1)
+        last.addWidget(self._automatic_button)
+        layout.addLayout(last)
 
         self._model = QStandardItemModel()
         self._model.setHorizontalHeaderLabels(
@@ -283,6 +294,9 @@ class FilesPage(QWidget):
         self._lock_button.clicked.connect(self.lock_wanted.emit)
         self._code_button.clicked.connect(self.code_wanted.emit)
         self._upload_button.clicked.connect(self.upload_wanted.emit)
+        self._automatic_button.clicked.connect(
+            self.automatic_wanted.emit
+        )
         self._warnings_button.clicked.connect(
             self.warnings_wanted.emit
         )
@@ -325,6 +339,61 @@ class FilesPage(QWidget):
         self._apply_search()
         self._on_selection_changed()
         self._update_buttons()
+
+    def update_files(
+        self, entries: list[IndexEntry], folders: Sequence[str] = ()
+    ) -> None:
+        """Replace all files while the user may be looking at them.
+
+        Keeps what is open and selected, and the place in the list.
+        """
+        view = self._files_view
+        rows = self._all_rows()
+        opened = {path for path, index in rows if view.isExpanded(index)}
+        chosen = {
+            path for path, index in rows
+            if view.selectionModel().isSelected(index)
+        }
+        current = self._path_in(view.currentIndex())
+        place = view.verticalScrollBar().value()
+        self.set_files(entries, folders)
+        selection = QItemSelection()
+        for path, index in self._all_rows():
+            if path in opened:
+                view.expand(index)
+            if path in chosen:
+                selection.select(index, index.siblingAtColumn(2))
+            if path == current:
+                view.selectionModel().setCurrentIndex(
+                    index, QItemSelectionModel.SelectionFlag.NoUpdate
+                )
+        view.selectionModel().select(
+            selection, QItemSelectionModel.SelectionFlag.ClearAndSelect
+        )
+        view.doItemsLayout()
+        view.verticalScrollBar().setValue(place)
+
+    def _all_rows(self) -> list[tuple[str, QModelIndex]]:
+        """Return path and first cell of all rows that a search leaves."""
+        rows: list[tuple[str, QModelIndex]] = []
+        todo = [QModelIndex()]
+        while todo:
+            parent = todo.pop()
+            for row in range(self._proxy.rowCount(parent)):
+                index = self._proxy.index(row, 0, parent)
+                rows.append((self._path_in(index), index))
+                if self._proxy.hasChildren(index):
+                    todo.append(index)
+        return rows
+
+    def _path_in(self, index: QModelIndex) -> str:
+        """Return the path that belongs to a row, "" if there is none."""
+        first = index.siblingAtColumn(0)
+        return self._paths[first.data(PATH_ROLE)] if index.isValid() else ""
+
+    def show_automatic(self, text: str) -> None:
+        """Say how the automatic uploads are going."""
+        self._automatic_label.setText(text)
 
     def reveal(self, folder: str) -> None:
         """Select ``folder`` and show it, also if a search hides it."""
@@ -568,6 +637,7 @@ class FilesPage(QWidget):
         self._lock_button.setEnabled(not busy)
         self._upload_button.setEnabled(not busy)
         self._folder_button.setEnabled(not busy)
+        self._automatic_button.setEnabled(not busy)
         self._restore_button.setEnabled(
             not busy and self._files_view.selectionModel().hasSelection()
         )
