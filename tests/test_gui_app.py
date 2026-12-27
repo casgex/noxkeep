@@ -39,6 +39,7 @@ import cloudvault.vault as vault_module
 from cloudvault.control import Control
 from cloudvault.errors import RemoteError
 from cloudvault.gui.app import MainWindow
+from cloudvault.gui.connect import ConnectPage
 from cloudvault.gui.files import FilesPage
 from cloudvault.gui.start import CodePage, SetupPage, StartPage, UnlockPage
 from cloudvault.gui.task import Task, rclone_targets
@@ -419,6 +420,198 @@ class Transfers(WindowTestCase):
         self.wait_page(window, FilesPage)
         self.wait(lambda: window.task is None)
         self.assertEqual(self.text(window, "errorBannerText"), "")
+
+
+class PretendSignIn:
+    """Stands in for ``SignIn``: the test decides what happens."""
+
+    latest = None
+
+    def __init__(self):
+        PretendSignIn.latest = self
+        self.url = ""
+        self.drives = []
+        self.chosen = []
+        self.end = threading.Event()
+        self.error = None
+        self.saving = False
+        self.saved = threading.Event()
+
+    def choose(self, drive):
+        self.chosen.append(drive)
+
+    def run(self, control):
+        control.begin()
+        try:
+            while not self.end.wait(0.01):
+                control.check()
+                if self.saving:
+                    control.commit()
+                    self.saved.set()
+            if self.error is not None:
+                raise self.error
+            return "onedrive2"
+        finally:
+            control.end()
+
+
+class Connect(WindowTestCase):
+    """Connecting an account; nothing here reaches rclone or a browser."""
+
+    def setUp(self):
+        super().setUp()
+        self.opened = []
+        self.browser_works = True
+
+        def open_url(url):
+            self.opened.append(url.toString())
+            return self.browser_works
+
+        for patcher in (
+            patch.object(app_module, "SignIn", PretendSignIn),
+            patch.object(app_module.QDesktopServices, "openUrl", open_url),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def connecting(self, recover=False):
+        """Return a window that waits for the sign-in, and the sign-in."""
+        window = self.window()
+        window.show_setup(recover)
+        window.page.set_targets(["gdrive:cloudvault"])
+        self.type_in(window, "passphraseEdit", "typed before")
+        self.press(window, "connectButton")
+        self.assertIsInstance(window.page, ConnectPage)
+        self.assertIsNone(window.task)
+        self.press(window, "onedriveButton")
+        self.assertIsNotNone(window.task)
+        return window, PretendSignIn.latest
+
+    def view(self, window):
+        return window.page.views.currentIndex()
+
+    def test_connect(self):
+        window, sign_in = self.connecting()
+        self.assertEqual(self.view(window), 1)
+        sign_in.url = "http://127.0.0.1:53682/auth?state=a%2Fb"
+        self.wait(lambda: self.opened)
+        QTest.qWait(250)
+        self.assertEqual(self.opened, [sign_in.url])
+        self.press(window, "browserButton")
+        self.assertEqual(self.opened, [sign_in.url] * 2)
+        sign_in.url = ""
+        self.wait(lambda: "Signed in" in self.text(window, "waitLabel"))
+        sign_in.end.set()
+        page = self.wait_page(window, SetupPage)
+        self.assertEqual(page.target_box.currentText(), "onedrive2:cloudvault")
+        self.assertEqual(page.passphrase_edit.text(), "typed before")
+        self.assertIn("onedrive2", page.note_banner.text())
+        self.assertNotIn("another folder", page.note_banner.text())
+        self.assertIsNone(window.task)
+
+    def test_connect_for_a_recovery(self):
+        window, sign_in = self.connecting(recover=True)
+        sign_in.end.set()
+        page = self.wait_page(window, SetupPage)
+        self.assertEqual(page.target_box.currentText(), "onedrive2:cloudvault")
+        self.assertIn("another folder", page.note_banner.text())
+        page.show_error("something")
+        self.assertEqual(page.note_banner.text(), "")
+
+    def test_back(self):
+        window = self.window()
+        window.show_setup(False)
+        form = window.page
+        self.press(window, "connectButton")
+        self.press(window, "backButton")
+        self.assertIs(window.page, form)
+
+    def test_choose_a_drive(self):
+        window, sign_in = self.connecting()
+        sign_in.drives = [("a", "Bundles"), ("b", "OneDrive (personal)")]
+        self.wait(lambda: self.view(window) == 2)
+        QTest.qWait(250)
+        self.press(window, "useButton")
+        self.assertEqual(sign_in.chosen, ["b"])
+        QTest.qWait(250)
+        self.assertEqual(self.view(window), 1)
+        sign_in.end.set()
+        self.wait_page(window, SetupPage)
+
+    def test_cancel_and_try_again(self):
+        window, first = self.connecting()
+        self.press(window, "cancelButton")
+        self.wait(lambda: window.task is None)
+        self.assertEqual(self.view(window), 0)
+        self.assertEqual(window.page.error_banner.text(), "")
+        self.press(window, "onedriveButton")
+        second = PretendSignIn.latest
+        self.assertIsNot(first, second)
+        second.drives = [("a", "A"), ("b", "B")]
+        self.wait(lambda: self.view(window) == 2)
+        window.page.drive_list.setCurrentRow(1)
+        self.press(window, "useButton")
+        self.assertEqual((first.chosen, second.chosen), ([], ["b"]))
+        second.end.set()
+        self.wait_page(window, SetupPage)
+
+    def test_failure(self):
+        window, sign_in = self.connecting()
+        sign_in.error = RemoteError("the sign-in was <b>refused</b>\u202e")
+        sign_in.end.set()
+        self.wait(lambda: window.task is None)
+        self.assertEqual(self.view(window), 0)
+        text = window.page.error_banner.text()
+        self.assertTrue(text.startswith("The sign-in was <b>refused</b>"))
+        self.assertNotIn("\u202e", text)
+
+    def test_no_browser(self):
+        self.browser_works = False
+        window, sign_in = self.connecting()
+        sign_in.url = "http://127.0.0.1:53682/auth?state=abc"
+        self.wait(lambda: self.opened)
+        edit = window.page.address_edit
+        self.assertEqual(edit.text(), sign_in.url)
+        self.assertFalse(edit.isHidden())
+        self.assertIn("could not", self.text(window, "waitLabel"))
+        self.browser_works = True
+        self.press(window, "browserButton")
+        self.assertIn("opens now", self.text(window, "waitLabel"))
+
+    def test_too_late_to_cancel(self):
+        window, sign_in = self.connecting()
+        sign_in.saving = True
+        self.assertTrue(sign_in.saved.wait(10))
+        self.press(window, "cancelButton")
+        self.assertIn("too late", self.text(window, "waitLabel"))
+        sign_in.end.set()
+        self.wait_page(window, SetupPage)
+
+    def test_close_asks_and_cancels(self):
+        window, _sign_in = self.connecting()
+        window.close()
+        self.assertTrue(window.isVisible())
+        box = window.findChild(QMessageBox)
+        self.assertIn("still working", box.text())
+        box.buttons()[0].click()
+        self.wait(lambda: not window.isVisible())
+        self.assertIsNone(window.task)
+
+    def test_signal_ends_it(self):
+        window, _sign_in = self.connecting()
+        window.quit()
+        self.wait(lambda: not window.isVisible(), 2)
+
+    def test_does_not_lock_during_the_sign_in(self):
+        window, sign_in = self.connecting()
+        window._lock_after = 0.2
+        window._lock_timer.setInterval(50)
+        QTest.qWait(600)
+        self.assertIsInstance(window.page, ConnectPage)
+        sign_in.end.set()
+        self.wait_page(window, SetupPage)
+        # The form holds a passphrase, so it goes away when nobody is there.
+        self.wait_page(window, StartPage)
 
 
 class LockAndClose(WindowTestCase):

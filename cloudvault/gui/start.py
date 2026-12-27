@@ -185,6 +185,7 @@ class SetupPage(QWidget):
 
     submitted = Signal(str, str, str)
     back_wanted = Signal()
+    connect_wanted = Signal()
 
     def __init__(
         self, folder: Path, recover: bool, parent=None
@@ -219,13 +220,17 @@ class SetupPage(QWidget):
             "for example gdrive:cloudvault"
         )
         form.addRow("Place in the cloud", self.target_box)
+        self.connect_button = button(
+            "Connect a cloud account…", "connectButton"
+        )
+        form.addRow("", self.connect_button)
         self.local_button = button(
             "Folder on this computer…", "localButton"
         )
         form.addRow("", self.local_button)
         hint = (
-            "An account that is set up in rclone, "
-            "then a colon and a folder."
+            "The name of a connected account, a colon and a folder. "
+            "The buttons fill this in."
         )
         if recover:
             hint += " Use the same place as for the original vault."
@@ -266,6 +271,8 @@ class SetupPage(QWidget):
                 "infoLabel",
             )
         )
+        self.note_banner = Banner("info", "noteBanner")
+        layout.addWidget(self.note_banner)
         self.error_banner = Banner("error", "errorBanner")
         layout.addWidget(self.error_banner)
         row = QHBoxLayout()
@@ -290,11 +297,13 @@ class SetupPage(QWidget):
         self.repeat_edit.returnPressed.connect(
             self.ok_button_click
         )
+        self.connect_button.clicked.connect(self.connect_wanted.emit)
         self.local_button.clicked.connect(self._choose_folder)
         self.back_button.clicked.connect(self.back_wanted.emit)
         self.ok_button.clicked.connect(self._submit)
         self._inputs = [
             self.target_box,
+            self.connect_button,
             self.local_button,
             self.passphrase_edit,
             self.repeat_edit,
@@ -346,6 +355,20 @@ class SetupPage(QWidget):
         self.target_box.blockSignals(False)
         self._refresh()
 
+    def use_account(self, name: str) -> None:
+        """Fill in a place in the account that was just connected."""
+        target = f"{name}:cloudvault"
+        self.target_box.addItem(target)
+        self.target_box.setCurrentText(target)
+        self.show_error("")
+        text = f"Your account is connected. rclone calls it {name}."
+        if self._recover:
+            text += (
+                " If your vault is in another folder than cloudvault, "
+                "change the place above."
+            )
+        self.note_banner.show_text(text)
+
     def set_busy(self, busy: bool) -> None:
         """Disable all inputs and buttons while busy."""
         self._busy = busy
@@ -353,6 +376,7 @@ class SetupPage(QWidget):
 
     def show_error(self, text: str) -> None:
         """Show an error and keep all fields."""
+        self.note_banner.show_text("")
         self.error_banner.show_text(text)
 
     def _submit(self) -> None:

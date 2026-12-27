@@ -197,7 +197,7 @@ class SetupPageTests(unittest.TestCase):
             widget(page, QPushButton, "okButton").text(), "Create vault"
         )
         hint = widget(page, QLabel, "targetHint").text()
-        self.assertIn("An account that is set up in rclone", hint)
+        self.assertIn("The name of a connected account", hint)
         self.assertNotIn("same place", hint)
         for name in ("passphraseEdit", "repeatEdit"):
             self.assertEqual(

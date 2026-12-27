@@ -6,7 +6,9 @@ CloudVault encrypts files on this computer before they go to a cloud provider. T
 
 ## Status
 
-Encryption, the encrypted index, upload with rclone, the commands and a window exist. The automatic tests use local folders as the target. A small trial with Google Drive also worked: create a vault, upload two small files, restore them and open the vault again with the recovery code. The window, large files, many files and interrupted uploads have not been tried with a real cloud account.
+Encryption, the encrypted index, upload with rclone, the commands and a window exist. The automatic tests use local folders as the target. A small trial with Google Drive also worked: create a vault, upload two small files, restore them and open the vault again with the recovery code. The window was used for a small trial with OneDrive, see [OneDrive](#onedrive). Large files, many files and interrupted uploads have not been tried with a real cloud account.
+
+CloudVault runs on Linux only for now. Windows and macOS do not work.
 
 CloudVault has had no independent security review. Do not use it as the only copy of real files.
 
@@ -64,7 +66,7 @@ The second line lets the environment in `.venv` see PySide6. It keeps what is al
 .venv/bin/python -s -m cloudvault.gui
 ```
 
-It uses the same vault as the commands, `~/.local/share/cloudvault`. `--vault FOLDER` chooses another one. For a cloud account, set up rclone first, as for the commands.
+It uses the same vault as the commands, `~/.local/share/cloudvault`. `--vault FOLDER` chooses another one. The window needs rclone too, as the commands do. It can connect a [OneDrive](#onedrive) account by itself; for others, set up rclone first.
 
 - Drag files or folders into the window, or press Upload. Several things are uploaded together, and Cancel undoes all of them.
 - A file or folder with a name that is already at the top of the vault replaces or updates that one, even if it comes from another place. The upload screen shows this before it starts.
@@ -113,6 +115,20 @@ Each example uses the same `--vault`. A real target looks like `gdrive:backup`. 
 | `list` | Lists the files in the vault. | None. |
 | `restore PATH --to FOLDER` | Restores one file or folder from the vault. | `--to FOLDER` is required. `--overwrite` replaces files that already exist. |
 | `restore --all --to FOLDER` | Restores every file in the vault. | `--all` and `--to FOLDER` are required. `--overwrite` replaces files that already exist. |
+
+## OneDrive
+
+In the window, choose "Create a new vault" or "Open an existing vault with its recovery code", then "Connect a cloud account…" and "OneDrive". Your browser opens, you sign in to Microsoft there and agree. The window then fills in the place, for example `onedrive:cloudvault`. This needs rclone 1.75 or newer; `rclone version` shows yours.
+
+The commands use the same accounts. Without the window, run `rclone config` in a terminal, make a new remote of the type Microsoft OneDrive, leave the client ID and secret empty, and sign in through the browser.
+
+- rclone gets access to all files in your OneDrive, not only to those of CloudVault. You can take the access back in your Microsoft account. If you cancel in the window, also close the sign-in page in the browser; if you had agreed there already, take the access back too.
+- rclone keeps the access in its configuration file, usually `~/.config/rclone/rclone.conf`. Never share that file.
+- The sign-in ends if rclone is not used for 90 days. Renew it with `rclone config reconnect onedrive:`.
+- Files that an upload replaces go to the recycle bin of OneDrive. They are encrypted, but can use space until OneDrive empties it.
+- Do not rename, move or delete anything inside the cloud folder.
+
+The automatic tests use a stand-in for Microsoft. In a small trial with a real OneDrive account, the sign-in, creating a vault and an upload worked.
 
 ## Google Drive
 
@@ -203,6 +219,7 @@ with TemporaryDirectory() as tmp:
 |---|---|
 | `cloudvault/__init__.py` | Package marker with a short description. |
 | `cloudvault/gui/` | The window: `app.py` is the main window, the others are its screens and helpers. |
+| `cloudvault/accounts.py` | Connects a cloud account with rclone, used by the window. |
 | `cloudvault/control.py` | Progress and Cancel, used by the window. |
 | `cloudvault/_text.py` | Makes names safe to show. |
 | `cloudvault/_files.py` | Low-level helpers for safe file replacement. |

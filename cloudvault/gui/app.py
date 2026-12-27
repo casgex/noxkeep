@@ -13,8 +13,8 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from PySide6.QtCore import QEvent, QSocketNotifier, Qt, QTimer
-from PySide6.QtGui import QGuiApplication, QIcon
+from PySide6.QtCore import QEvent, QSocketNotifier, Qt, QTimer, QUrl
+from PySide6.QtGui import QDesktopServices, QGuiApplication, QIcon
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
@@ -25,8 +25,10 @@ from PySide6.QtWidgets import (
 )
 
 from cloudvault._text import escape_text
+from cloudvault.accounts import SignIn
 from cloudvault.control import Control
 from cloudvault.errors import CancelledError, UnsafePathError
+from cloudvault.gui.connect import ConnectPage
 from cloudvault.gui.files import FilesPage
 from cloudvault.gui.menu import MenuError, add_entry, remove_entry
 from cloudvault.gui.start import CodePage, SetupPage, StartPage, UnlockPage
@@ -177,6 +179,7 @@ class MainWindow(QMainWindow):
         self._files: FilesPage | None = None
         self._form: QWidget | None = None
         self._targets: Task | None = None
+        self._sign_in: SignIn | None = None
         self._stack = QStackedWidget()
         self.setCentralWidget(self._stack)
         self._progress_timer = QTimer(self)
@@ -231,6 +234,7 @@ class MainWindow(QMainWindow):
         """Show the form for a new vault or for the recovery code."""
         page = SetupPage(self.folder, recover)
         page.back_wanted.connect(self.show_start)
+        page.connect_wanted.connect(self.show_connect)
         page.submitted.connect(
             lambda target, code, passphrase: self.set_up(
                 recover, target, code, passphrase
@@ -248,6 +252,16 @@ class MainWindow(QMainWindow):
         if isinstance(self._form, SetupPage) and task.result:
             self._form.set_targets(task.result)
         task.deleteLater()
+
+    def show_connect(self) -> None:
+        """Show the screen to connect a cloud account."""
+        page = ConnectPage()
+        page.back_wanted.connect(lambda: self._show(self._form))
+        page.start_wanted.connect(self.connect_account)
+        page.cancel_wanted.connect(self.cancel)
+        page.browser_wanted.connect(self._open_browser)
+        page.drive_chosen.connect(self._choose_drive)
+        self._show(page)
 
     def show_files(self) -> None:
         """Show the list of files."""
@@ -383,6 +397,12 @@ class MainWindow(QMainWindow):
 
     def _show_progress(self) -> None:
         """Show the newest progress of the task."""
+        if self._sign_in is not None and isinstance(self.page, ConnectPage):
+            self.page.show_url(self._sign_in.url)
+            if self._sign_in.drives:
+                self.page.show_drives(self._sign_in.drives)
+                self._sign_in.drives = []
+            return
         if self.task is None or not isinstance(self.page, ProgressPage):
             return
         latest = self.task.latest
@@ -391,7 +411,9 @@ class MainWindow(QMainWindow):
 
     def cancel(self) -> None:
         """Cancel the task, if it is not too late."""
-        if self.task is None or not isinstance(self.page, ProgressPage):
+        if self.task is None or not isinstance(
+            self.page, (ProgressPage, ConnectPage)
+        ):
             return
         if self.task.control.cancel():
             self.page.set_cancelling()
@@ -402,6 +424,36 @@ class MainWindow(QMainWindow):
         """Stop deleting what is left of a cancelled upload."""
         if self.task is not None:
             self.task.control.skip_clean_up()
+
+    def connect_account(self) -> None:
+        """Sign in to a cloud account in the browser."""
+        if self.task is not None:
+            return
+        page = self.page
+        page.show_waiting()
+        self._sign_in = SignIn()
+
+        def done(task: Task) -> None:
+            self._sign_in = None
+            if isinstance(task.error, CancelledError):
+                page.show_choice()
+            elif task.error is not None:
+                page.show_error(describe_error(task.error))
+            else:
+                self._show(self._form)
+                self._form.use_account(task.result)
+
+        self._start("", self._sign_in.run, done)
+
+    def _open_browser(self, url: str) -> None:
+        """Open the sign-in in the browser of the user."""
+        self.page.set_browser_opened(QDesktopServices.openUrl(QUrl(url)))
+
+    def _choose_drive(self, drive: str) -> None:
+        """Go on with the chosen drive of the account."""
+        if self._sign_in is not None:
+            self.page.set_reading()
+            self._sign_in.choose(drive)
 
     def unlock(self, passphrase: str) -> None:
         """Open the vault."""
@@ -663,7 +715,10 @@ class MainWindow(QMainWindow):
             event.accept()
         elif self.task is not None:
             event.ignore()
-            if isinstance(self.page, ProgressPage) and not self._closing:
+            if (
+                isinstance(self.page, (ProgressPage, ConnectPage))
+                and not self._closing
+            ):
                 self._ask(
                     "CloudVault is still working. Do you want to cancel "
                     "and close?",
