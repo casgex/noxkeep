@@ -6,7 +6,9 @@ CloudVault encrypts files on this computer before they go to a cloud provider. T
 
 ## Status
 
-Stages 1 and 2 exist. Stage 1 is encryption. Stage 2 is the encrypted index, upload with rclone, and the commands. There is no window yet. It has only been tested with local folders as the target, not yet with a real cloud account. Do not use CloudVault as the only copy of real files yet.
+Stages 1 and 2 exist. Stage 1 is encryption. Stage 2 is the encrypted index, upload with rclone, and the commands. There is no window yet. The automatic tests use local folders as the target. A small trial with Google Drive also worked: create a vault, upload two small files, restore them and open the vault again with the recovery code. Large files, many files and interrupted uploads have not been tried with a real cloud account.
+
+CloudVault has had no independent security review. Do not use it as the only copy of real files.
 
 ## How it protects files
 
@@ -46,7 +48,7 @@ Tested with Python 3.14.
 
 ## Commands
 
-The commands need rclone. Tested with rclone version 1.76.1. For a real cloud account, set up the target first with `rclone config`. Run the commands from the project folder.
+The commands need rclone. Tested with rclone version 1.76.1. For a real cloud account, set up the target first with `rclone config`; see [Google Drive](#google-drive) for an example. Run the commands from the project folder.
 
 First try with a local folder. No cloud account is involved:
 
@@ -73,6 +75,27 @@ Each example uses the same `--vault`. A real target looks like `gdrive:backup`. 
 | `list` | Lists the files in the vault. | None. |
 | `restore PATH --to FOLDER` | Restores one file or folder from the vault. | `--to FOLDER` is required. `--overwrite` replaces files that already exist. |
 | `restore --all --to FOLDER` | Restores every file in the vault. | `--all` and `--to FOLDER` are required. `--overwrite` replaces files that already exist. |
+
+## Google Drive
+
+rclone's own shared client ID for Google Drive is being retired during 2026, so make your own first. The full steps are in the [rclone guide](https://rclone.org/drive/#making-your-own-client-id). In short, in the [Google Cloud Console](https://console.cloud.google.com/):
+
+1. Create a project and enable the Google Drive API.
+2. Set up the consent screen with the audience "External".
+3. Under "Data Access", add the scope `https://www.googleapis.com/auth/drive.file`. With it, rclone can only reach files it created itself.
+4. Under "Audience", add your own Google account as a test user, or publish the app.
+5. Create an OAuth client of the type "Desktop app" and note the client ID and client secret.
+
+Then run `rclone config`, make a new remote called `gdrive` of the type Google Drive, enter the client ID and secret, and choose the scope `drive.file`. After that, create the vault:
+
+```sh
+.venv/bin/python -m cloudvault init --remote gdrive:cloudvault
+```
+
+- While the Google app is in "Testing", the sign-in expires after a week. Renew it with `rclone config reconnect gdrive:`.
+- rclone keeps the access to your account in its configuration file, usually `~/.config/rclone/rclone.conf`. Never share that file. `rclone config` also shows the client secret and the access token on the screen.
+- Do not delete the Google Cloud project, and keep using the same client ID. With the scope `drive.file`, rclone cannot see files made with another client ID.
+- Do not rename, move or delete anything inside the cloud folder.
 
 ## On a new computer
 
@@ -152,3 +175,9 @@ with TemporaryDirectory() as tmp:
 | `cloudvault/vault.py` | Vault operations: create, recover, open, upload and restore. |
 
 See [DESIGN.md](DESIGN.md) for the full security design.
+
+## License
+
+Copyright (C) 2026 Casi
+
+CloudVault is free software under the GNU General Public License, version 3. See [LICENSE](LICENSE) for the full text. It comes without any warranty.
