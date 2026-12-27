@@ -77,6 +77,23 @@ def _address(url: str, name: str) -> QLineEdit:
     return edit
 
 
+def _add_steps(
+    layout: QVBoxLayout,
+    text: str,
+    name: str,
+    page_button: QWidget,
+    address: QLineEdit,
+) -> None:
+    """Add a guide, with what opens the page right below its step 1."""
+    first, others = text.split("\n2. ")
+    layout.addWidget(plain_label(first, f"{name}Label"))
+    layout.addWidget(page_button)
+    form = QFormLayout()
+    form.addRow("Page address", address)
+    layout.addLayout(form)
+    layout.addWidget(plain_label(f"2. {others}", f"{name}StepsLabel"))
+
+
 class ConnectPage(QWidget):
     """Show how to connect a cloud account."""
 
@@ -236,17 +253,20 @@ class ConnectPage(QWidget):
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 0, 0, 0)
-        text = OLD_ID if self._existing else NEW_ID
-        layout.addWidget(plain_label(text, "idLabel"))
         self.id_page_button = button(
             "Open Google's page", "idPageButton"
         )
-        layout.addWidget(self.id_page_button)
-        form = QFormLayout()
-        layout.addLayout(form)
         self._id_page = IDS_PAGE if self._existing else ID_PAGE
         self.id_address_edit = _address(self._id_page, "idAddressEdit")
-        form.addRow("Page address", self.id_address_edit)
+        _add_steps(
+            layout,
+            OLD_ID if self._existing else NEW_ID,
+            "id",
+            self.id_page_button,
+            self.id_address_edit,
+        )
+        form = QFormLayout()
+        layout.addLayout(form)
         self.client_id_edit = QLineEdit()
         self.client_id_edit.setObjectName("clientIdEdit")
         form.addRow("Client ID", self.client_id_edit)
@@ -278,15 +298,13 @@ class ConnectPage(QWidget):
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(plain_label(API, "apiLabel"))
         self.api_page_button = button(
             "Open Google's page", "apiPageButton"
         )
-        layout.addWidget(self.api_page_button)
-        form = QFormLayout()
-        layout.addLayout(form)
         self.api_address_edit = _address(API_PAGE, "apiAddressEdit")
-        form.addRow("Page address", self.api_address_edit)
+        _add_steps(
+            layout, API, "api", self.api_page_button, self.api_address_edit
+        )
         self.sign_in_button = button("Sign in", "signInButton")
         layout.addWidget(self.sign_in_button)
         self.api_back_button = button("Back", "apiBackButton")

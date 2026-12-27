@@ -6,7 +6,7 @@ import unittest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 try:
-    from PySide6.QtCore import Qt
+    from PySide6.QtCore import QPoint, Qt
     from PySide6.QtWidgets import (
         QApplication,
         QLabel,
@@ -109,6 +109,12 @@ class ConnectPageTests(unittest.TestCase):
         widget(self.page, QLineEdit, "clientSecretEdit").setText(client_secret)
         widget(self.page, QPushButton, "nextButton").click()
 
+    def guide(self, name):
+        """Return the text of a guide, which is around its button."""
+        return "\n".join(
+            widget(self.page, QLabel, f"{name}{part}").text()
+            for part in ("Label", "StepsLabel"))
+
     # Initial / choice view
 
     def test_initial_view_title_and_intro(self):
@@ -183,8 +189,7 @@ class ConnectPageTests(unittest.TestCase):
     def test_view3_texts(self):
         widget(self.page, QPushButton, "googleButton").click()
         self.assertEqual(self.views().currentIndex(), 3)
-        self.assertEqual(
-            widget(self.page, QLabel, "idLabel").text(), connect.NEW_ID)
+        self.assertEqual(self.guide("id"), connect.NEW_ID)
         self.assertEqual(
             widget(self.page, QPushButton, "idPageButton").text(),
             "Open Google's page")
@@ -200,13 +205,39 @@ class ConnectPageTests(unittest.TestCase):
         self.page = ConnectPage(existing=True)
         got = self.collect("page_wanted")
         widget(self.page, QPushButton, "googleButton").click()
-        text = widget(self.page, QLabel, "idLabel").text()
+        text = self.guide("id")
+        self.assertEqual(text, connect.OLD_ID)
         self.assertIn("Use the ID that made the vault", text)
         self.assertNotIn("new project", text)
         widget(self.page, QPushButton, "idPageButton").click()
         self.assertEqual(got, [(IDS_PAGE,)])
         self.assertEqual(
             widget(self.page, QLineEdit, "idAddressEdit").text(), IDS_PAGE)
+
+    def test_page_opens_right_below_step_1(self):
+        for existing in (False, True):
+            with self.subTest(existing=existing):
+                self.page.close()
+                self.page = ConnectPage(existing=existing)
+                self.page.resize(900, 620)
+                self.page.show()
+                self.step2()
+                for name, view, last in (
+                    ("id", 3, "clientIdEdit"), ("api", 4, "signInButton")
+                ):
+                    self.views().setCurrentIndex(view)
+                    QApplication.processEvents()
+                    self.assertIn(
+                        "\n1. Open Google's page",
+                        widget(self.page, QLabel, f"{name}Label").text())
+                    tops = [
+                        self.page.findChild(QWidget, found).mapTo(
+                            self.page, QPoint(0, 0)).y()
+                        for found in (
+                            f"{name}Label", f"{name}PageButton",
+                            f"{name}AddressEdit", f"{name}StepsLabel", last)
+                    ]
+                    self.assertEqual(tops, sorted(set(tops)))
 
     def test_texts_name_the_buttons_of_google(self):
         for text, words in (
@@ -316,8 +347,7 @@ class ConnectPageTests(unittest.TestCase):
     def test_view4_texts(self):
         self.step2()
         self.assertEqual(self.views().currentIndex(), 4)
-        self.assertEqual(
-            widget(self.page, QLabel, "apiLabel").text(), connect.API)
+        self.assertEqual(self.guide("api"), connect.API)
         self.assertEqual(
             widget(self.page, QPushButton, "apiPageButton").text(),
             "Open Google's page")
