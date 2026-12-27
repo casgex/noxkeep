@@ -8,9 +8,12 @@ Goal: files are encrypted on this computer before they go to a cloud provider. T
 
 Protected against: a leak or a curious provider; changed, cut, extended, mixed or swapped data inside an encrypted file.
 Not protected against:
+
 - Malware on this computer; a stolen key file together with its passphrase; loss of both the passphrase and the recovery code.
 - Old copies of the key file: changing the passphrase does not change the master key, so an older copy still opens everything with the older passphrase. A stolen recovery code opens everything by itself and cannot be revoked. After such a leak the only remedy is a new master key and encrypting all files again, in a new vault.
 - The provider still sees the number of files, when they change, and their rounded-up size (see "Hiding the size"). A rounded size, or the rounded sizes of a whole group of files, can still hint at a known file.
+- Because unchanged files are left out, the provider sees which objects are replaced at each upload. It can link the versions of one file and learn how often it changes, but not its name or content.
+- `uploaded.json` holds no names, but it links each object name to the exact size and times of the file. Together with the listing of the cloud it undoes the hiding of the size, so the vault folder must not be synchronised or shared.
 - Deleted files, and old versions put back in place of new ones, are not detected by the encrypted file format alone; the encrypted index of stage 2 does that, compared with the newest state this computer has seen. Two whole files that were swapped are valid files: they are only noticed when `decrypt_file` is given `expected_path`, so callers must give it whenever they know which file they asked for.
 - Changes through a memory mapping while a file is being encrypted. Databases and running virtual machines must be closed first.
 
@@ -103,6 +106,7 @@ Vault folder on this computer (mode 0700, files 0600; default `~/.local/share/cl
 | `vault.key` | key file of stage 1 |
 | `config.json` | `{"format":"cloudvault-config","version":1,"remote":str,"vault_id":<32 hex>}` |
 | `state.json` | `{"format":"cloudvault-state","version":1,"generation":int,"index_id":<32 hex>,"unfinished":[[int, <32 hex>], ...]}`: the newest index this computer has seen, and number and id of the indexes it began to send without finishing (the newest 1000). A lower generation is never written over a higher one |
+| `uploaded.json` | the record of uploaded files, see "Leaving out unchanged files"; missing until the first upload |
 | `lock` | locked with `fcntl.flock` (exclusive, not waiting) during every operation; if taken: `VaultStateError`. Made by the first operation |
 | `work/` | encrypted files on their way and, for a moment, the readable index. Emptied at the start of every operation, which is safe because the lock is held |
 
@@ -113,7 +117,7 @@ In the cloud, below the chosen rclone target:
 | `objects/<file id>.cvlt` | one encrypted file (stage 1 format); the name is its own random 16-byte file id as 32 lower-case hex digits |
 | `index/<generation>.cvlt` | the encrypted index; the generation is written with exactly 12 decimal digits |
 
-The key file, `config.json` and `state.json` are never sent.
+The key file, `config.json`, `state.json` and `uploaded.json` are never sent.
 
 ### Transfer (`cloudvault/remote.py`)
 
@@ -126,6 +130,7 @@ The key file, `config.json` and `state.json` are never sent.
 - `download(name: str, local: Path, max_size: int) -> None`: `cat`, started with `subprocess.Popen`; its output is written to `local`, which is made with O_EXCL | O_NOFOLLOW and mode 0600 (`FileExistsError` if it exists). Not found gives `RemoteNotFoundError`. More than `max_size` bytes: rclone is stopped, `TamperedError`. After any error or interruption rclone no longer runs and `local` is removed. So the provider can neither fill the disk nor put a folder or a link in place of a file.
 - `delete(name: str) -> None`: `deletefile`; not found is fine.
 - `names(folder: str) -> list[str]`: `lsf --files-only`, the names directly in that folder, sorted; a missing folder gives `[]`.
+- `sizes(folder: str) -> dict[str, int]`: `lsjson --files-only`, the size of every file directly in that folder; a missing folder gives `{}`. -1 means unknown, also when a name occurs twice with different sizes (Google Drive allows this). Other output than expected is a `RemoteError`.
 - `is_empty() -> bool`: `lsf` of the target itself gives no output or "not found", or lists nothing but the folders `index` and `objects`, and both are empty (a failed `init` can leave these behind).
 
 ### Index (`cloudvault/index.py`)
@@ -147,9 +152,9 @@ The key file, `config.json` and `state.json` are never sent.
 - Both: the vault folder and a local cloud target must not be equal or inside each other (`ValueError`), because the key file would then be in the cloud. The folder is checked again right before the first file is written. If anything fails, exactly the files and folders they made on this computer are removed again. If `create_vault` had begun to send its index, it is deleted in the cloud too; if that fails, the error names the file to delete.
 - `open_vault(folder: Path, passphrase: str) -> Vault`: reads the key file and `config.json`. The `vault_id` in the config must match the master key, else `VaultStateError`. Missing or damaged files give `VaultStateError`, a wrong passphrase stays `KeyFileError`.
 - `Vault.list_files() -> list[IndexEntry]`, sorted by path.
-- `Vault.upload(source: Path, *, stored_as: str | None = None) -> Report`
+- `Vault.upload(source: Path, *, stored_as: str | None = None, again: bool = False) -> Report`; `again` sends unchanged files too.
 - `Vault.restore(destination: Path, *, path: str | None = None, overwrite: bool = False) -> Report`
-- `Report(done: list[str], skipped: list[tuple[str, str]], failed: list[tuple[str, str]])`: dataclass; stored paths in `done`, (path, reason) in the others.
+- `Report(done: list[str], skipped: list[tuple[str, str]], failed: list[tuple[str, str]], unchanged: list[str])`: dataclass; stored paths in `done` and `unchanged`, (path, reason) in the others.
 - `Vault.warnings: list[str]`: filled by the operations.
 
 Reading the newest index:
@@ -160,17 +165,25 @@ Reading the newest index:
 5. If the generation is higher than in `state.json`, the pair of generation and index id from `state.json` must be in `history`, else `TamperedError`: the new version does not build on the one this computer knows, so uploads of this computer may be missing from it. This notices two computers that uploaded at the same moment, and a provider that hid an upload from another computer. The way out is `init --recover` into a new vault folder, and then uploading the missing files again.
 6. Otherwise write the generation and index id to `state.json` (atomically, synced); numbers in `unfinished` that are not higher than this generation are dropped.
 
-Missing files: `list_files` and `upload` compare the index with one listing of `objects/` and add a warning for every stored file whose object is not there.
+Missing and damaged objects: `list_files` and `upload` compare the index with one listing of `objects/` with sizes, and add a warning for every stored file whose object is not there or does not have exactly the size it must have (`encrypted_size` in `container.py`). Paths that the upload sends again get no warning. Damage that keeps the size is only noticed when restoring.
 
 Upload:
 1. `stored_as`, or the last part of the absolute source path, is the stored name. A folder is walked without following links; its files get `<name>/<path inside>`. The source itself being a link, missing, or neither a file nor a folder, is a `ValueError`; a source inside the vault folder or inside a local cloud target too, and a stored name with a part that looks like a temporary file (see 2). If the cloud holds an unreadable index with a higher number than the one that was read, and it is not one of this computer's own cut-off uploads (its number together with the file id in its first 21 bytes is in `unfinished`), the upload stops with a `VaultStateError` that names the file: another computer may have made it, and going on would lose its changes. The user can delete the file if it is not needed.
 2. Skipped, each with a reason: symbolic links; everything that is neither a regular file nor a folder; names that match `.cloudvault-tmp-` + exactly 8 characters of `a-z0-9_`; the vault folder itself; the folder of a local cloud target. The last two are recognised by device and inode. Folders that cannot be read are reported as failed. Empty folders are not stored.
 3. A new path that would be a folder of a path already in the vault, or the other way round (a file became a folder since the last upload), is reported as failed with the other path in the reason, and is not sent. The others go on.
-4. Each file: encrypt into `work/`, take its file id, remember it for step 7, send it as `objects/<file id>.cvlt`, remove it from `work/`. `SourceChangedError`, `UnsafePathError`, `ValueError` and `OSError` of one file are reported as failed and the others go on. A `RemoteError` stops the upload.
+4. An unchanged file is left out, see below. Each other file: encrypt into `work/`, take its file id, remember it for step 7, send it as `objects/<file id>.cvlt`, remove it from `work/`. `SourceChangedError`, `UnsafePathError`, `ValueError` and `OSError` of one file are reported as failed and the others go on. A `RemoteError` stops the upload.
 5. If at least one file was sent: list `index/` again. If the highest number is not the same as at the start: `VaultStateError` (another computer uploaded, or the listing is wrong). The `history` of the new index is that of the old one plus the old one itself. Note the new number and index id in `unfinished`, then send the new index under the highest number + 1 (a number is never used twice, so a cut-off upload never damages the old index), download it again and compare every byte, else `RemoteError`; then write `state.json`.
 6. Only then delete the objects that were replaced, and the indexes with a lower number than the new one, except the one that was read at the start. An index with a higher number is never deleted. Errors here are warnings.
 7. If the upload stops before the new index is being sent (also after Ctrl-C), the objects already sent are deleted again, as far as possible (it gives up after three failures in a row). Once sending the index has begun, nothing is deleted, because it may have arrived.
 8. Files that no longer exist on this computer stay in the vault.
+9. If no file was sent, nothing is written: no new index, and the record stays as it is.
+
+Leaving out unchanged files (when unsure, the file is sent):
+- `uploaded.json` is `{"format":"cloudvault-uploaded","version":1,"files":[[<object id>, inode, size, mtime_ns, ctime_ns], ...]}`, sorted by object id. It holds no names. It is written after `state.json` in step 5, before the clean-up of step 6, with the old rows whose object is still in the index and the rows of the files just sent. A failure to write it is a warning. If it is missing, everything is sent; if it is damaged or unreadable too, with a warning.
+- A file is unchanged only if all of this holds: the vault has an entry for its stored path; the object of this entry is in the cloud with the right size; the record has a row for exactly this object; `lstat`, when its turn comes, shows a regular file with the same inode, size, mtime and ctime as the row; size and mtime are also those of the entry. The device number is not compared, because btrfs can change it at every start.
+- The change time (ctime) is what makes this safe: programs can set the modification time back, but not the change time. The values of a row come from the open file that was encrypted (`encrypt_file_observed`), not from its path.
+- No row is made, so the file is sent again next time, if the change time cannot be trusted: it is less than 60 seconds old when encrypting begins, or in the future; it is a multiple of 10 ms (coarse times); the file is not on btrfs, ext4, xfs or f2fs (found with `mnt_id` in `/proc/self/fdinfo` and `/proc/self/mountinfo`); or `fsync` of the open source fails.
+- The `fsync` comes before the first `fstat`. Linux changes the times of a file at the first write to a page mapped into memory, and not again until that page was written to disk. After the `fsync` the next such write is visible. Only the upload of files does this, never `encrypt_file`, because the readable index is encrypted with it and should not be forced onto the disk.
 
 Restore:
 1. `path` is one file or a folder in the vault; `None` means everything. No match: `ValueError`.
@@ -185,7 +198,7 @@ Restore:
 `python -m cloudvault [--vault FOLDER] COMMAND`
 
 - `init --remote TARGET [--recover]`: asks for the passphrase twice; with `--recover` first for the recovery code (hidden input). Without it, prints the recovery code once, with the advice to write it on paper and keep it secret.
-- `upload SOURCE [--as NAME]`
+- `upload SOURCE [--as NAME] [--again]`: the last line is `N uploaded, M unchanged, S skipped, F failed`; unchanged files are not listed one by one.
 - `list`: size, local time and path per line, then the number of files.
 - `restore (PATH | --all) --to FOLDER [--overwrite]`
 - Passphrases and recovery codes are only read with `getpass`, never from the command line or the environment.
@@ -199,7 +212,11 @@ Restore:
 - That a cloud folder and the vault folder overlap is only noticed for a plain local path, not for an rclone remote that points to a local folder (type `local` or `alias`). A vault folder inside a folder that another program synchronises sends the locked key file to that provider.
 - A new computer has no `state.json` yet, so it cannot notice that the whole vault was put back to an older state.
 - An upload that breaks off sends nothing: there is no partial progress. A large first upload over a bad line is better done folder by folder.
-- Every upload sends all given files again. There is no version history, and no command to remove a file from the vault.
+- "Unchanged" means that the file looks the same on this computer and that the cloud lists its object with the right size. The content of the object in the cloud was not checked. `upload --again` sends everything again.
+- On other file systems than btrfs, ext4, xfs and f2fs (USB sticks with exFAT, network folders, memory) every upload sends all files again. So does the first upload of a computer without a record.
+- A single write that takes longer than 60 seconds, and during which the upload reads the file, can leave a half-written copy that counts as unchanged until the file changes again.
+- After a power failure, some setups (such as the mount option `lazytime`) could keep new content with an old change time. `--again` is the remedy.
+- There is no version history, and no command to remove a file from the vault.
 - If the newest index in the cloud is damaged after this computer has seen it, every command refuses to work, because this looks the same as an old state put back. `init --recover` into a new vault folder then opens the previous index, with a warning; uploads are refused until the damaged index file is deleted in the cloud by hand (the error names it). Files that the last upload replaced are then missing, because their older objects were deleted; all others can be restored.
 - An encrypted file needs free disk space in the vault folder while it is sent or restored.
 - After a crash or a failed clean-up, objects that no index mentions can stay in the cloud. They take space but do no harm.

@@ -12,7 +12,7 @@ CloudVault has had no independent security review. Do not use it as the only cop
 
 ## How it protects files
 
-One master key protects the vault. A new key is made for each file. That file key is locked with a key made from the master key. The key file itself is locked with a passphrase. The passphrase is stretched with Argon2id before it is used. Each encryption also uses fresh random values, so encrypting the same file twice gives different output. The cloud provider can still see the number of files, when files change and their rounded-up size. A rounded size can still hint at a known file.
+One master key protects the vault. A new key is made for each file. That file key is locked with a key made from the master key. The key file itself is locked with a passphrase. The passphrase is stretched with Argon2id before it is used. Each encryption also uses fresh random values, so encrypting the same file twice gives different output. The cloud provider can still see the number of files, which stored files are replaced at each upload, and their rounded-up size. A rounded size can still hint at a known file.
 
 The vault also keeps an encrypted index of the files stored. The index is encrypted with a separate key made from the master key. With it, CloudVault notices missing, changed and swapped files. It also notices when the cloud holds an older or different version of the vault, or when an upload from another computer does not build on the version this computer last saw.
 
@@ -28,7 +28,10 @@ The vault also keeps an encrypted index of the files stored. The index is encryp
 - CloudVault is not protected against malware on the computer.
 - Write down the recovery code when you run `init`. It is shown only once.
 - Uploading a file again replaces the old version. There is no history of old versions.
-- Every upload sends all given files again.
+- An upload leaves out files that did not change since the last one. When CloudVault is not sure, it sends the file. The first upload from a computer sends everything.
+- A file changed less than a minute before an upload is sent again by the next one, even if it did not change after that.
+- Only files on btrfs, ext4, xfs or f2fs can be left out. From other places, such as most USB sticks and network folders, every upload sends all files again.
+- `unchanged` does not mean that the copy in the cloud was opened and checked. Only its presence and size are compared. Use `upload --again` when you doubt the copy in the cloud: it sends all given files again.
 - An upload that breaks off changes nothing in the vault.
 - Files deleted on this computer stay in the vault. There is no command to remove a file from the vault.
 - Only one computer at a time may upload.
@@ -71,7 +74,7 @@ Each example uses the same `--vault`. A real target looks like `gdrive:backup`. 
 | `--vault FOLDER` | Chooses the vault folder. It goes before the command. | Default: `~/.local/share/cloudvault`. |
 | `init --remote TARGET` | Creates a new vault. Asks for the new passphrase twice. | `--remote TARGET` is required. |
 | `init --remote TARGET --recover` | Opens an existing vault with a recovery code. Asks for the recovery code first, then for a new passphrase twice. | `--recover` |
-| `upload SOURCE` | Encrypts and uploads a file or folder. | `--as NAME` stores the source under NAME. |
+| `upload SOURCE` | Encrypts and uploads the new and changed files of a file or folder. | `--as NAME` stores the source under NAME. `--again` sends unchanged files too. |
 | `list` | Lists the files in the vault. | None. |
 | `restore PATH --to FOLDER` | Restores one file or folder from the vault. | `--to FOLDER` is required. `--overwrite` replaces files that already exist. |
 | `restore --all --to FOLDER` | Restores every file in the vault. | `--all` and `--to FOLDER` are required. `--overwrite` replaces files that already exist. |

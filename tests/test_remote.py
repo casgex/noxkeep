@@ -428,6 +428,46 @@ class RemoteFailureTestCase(RemoteTestCase):
                 with self.assertRaises(RemoteError):
                     self.remote.size("x.txt")
 
+    def test_sizes_of_a_folder(self):
+        self.assertEqual(self.remote.sizes("objects"), {})
+        for name, data in (("b.cvlt", b"12345"), ("a b.cvlt", b"")):
+            self.remote.upload(
+                self.write_local("x", data), f"objects/{name}"
+            )
+        (self.remote_dir / "objects" / "folder").mkdir()
+        self.assertEqual(
+            self.remote.sizes("objects"), {"b.cvlt": 5, "a b.cvlt": 0}
+        )
+
+    def test_sizes_checks_the_output_of_rclone(self):
+        payload = self.root / "payload"
+        self.install_fake(f"#!/bin/sh\nexec cat '{payload}'\n")
+        for bad in (
+            b"",
+            b"{}",
+            b"[1]",
+            b'[{"Name":"a"}]',
+            b'[{"Name":1,"Size":1}]',
+            b'[{"Name":"a","Size":true}]',
+            b'[{"Name":"a","Size":"1"}]',
+            b"\xff",
+        ):
+            with self.subTest(payload=bad):
+                payload.write_bytes(bad)
+                with self.assertRaises(RemoteError):
+                    self.remote.sizes("objects")
+        payload.write_bytes(
+            b'[{"Name":"a","Size":1},{"Name":"a","Size":2},'
+            b'{"Name":"b","Size":-1},{"Name":"c","Size":3},'
+            b'{"Name":"c","Size":3}]'
+        )
+        self.assertEqual(
+            self.remote.sizes("objects"), {"a": -1, "b": -1, "c": 3}
+        )
+        self.install_fake("#!/bin/sh\nexit 1\n")
+        with self.assertRaises(RemoteError):
+            self.remote.sizes("objects")
+
     def test_download_larger_than_allowed_is_refused(self):
         local = self.write_local("big.bin", b"x" * 3_000_000)
         self.remote.upload(local, "big.bin")

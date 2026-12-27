@@ -10,7 +10,7 @@ import shutil
 import stat
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -24,7 +24,8 @@ from cloudvault._files import (
 from cloudvault.container import (
     _validate_path,
     decrypt_file,
-    encrypt_file,
+    encrypted_size,
+    encrypt_file_observed,
     max_encrypted_size,
 )
 from cloudvault.errors import (
@@ -50,6 +51,10 @@ from cloudvault.keys import (
 from cloudvault.remote import Remote
 
 _MAX_JSON_SIZE = 64 * 1024
+_RECORD_NAME = "uploaded.json"
+_MAX_RECORD_SIZE = 1024**3
+_MIN_CTIME_AGE_NS = 60_000_000_000
+_COARSE_CTIME_NS = 10_000_000
 _GENERATION_MAX = 999_999_999_999
 _HEX_DIGITS = frozenset("0123456789abcdef")
 _TEMP_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_")
@@ -64,6 +69,7 @@ class Report:
     done: list[str]
     skipped: list[tuple[str, str]]
     failed: list[tuple[str, str]]
+    unchanged: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -119,15 +125,19 @@ class Vault:
         """Return the stored files, sorted by path."""
         with self._locked():
             index = self._read_newest_index().index
-            self._warn_missing_objects(index)
+            self._warn_broken_objects(index)
             return sorted(index.files.values(), key=lambda e: e.path)
 
     def upload(
-        self, source: Path, *, stored_as: str | None = None
+        self,
+        source: Path,
+        *,
+        stored_as: str | None = None,
+        again: bool = False,
     ) -> Report:
         """Encrypt ``source`` and send it to the cloud."""
         with self._locked():
-            return self._upload_locked(Path(source), stored_as)
+            return self._upload_locked(Path(source), stored_as, again)
 
     def restore(
         self,
@@ -181,7 +191,7 @@ class Vault:
                 os.unlink(entry.path)
 
     def _upload_locked(
-        self, source: Path, stored_as: str | None
+        self, source: Path, stored_as: str | None, again: bool = False
     ) -> Report:
         """Upload inside the lock."""
         source = _resolve(source)
@@ -207,7 +217,7 @@ class Vault:
                     f"{number:012d}.cvlt in the cloud target only "
                     "if it is not needed, then try again"
                 )
-        missing_paths = self._missing_paths(index)
+        broken_paths = self._broken_paths(index)
         if stored_as is not None and not isinstance(stored_as, str):
             raise ValueError("stored_as must be a string")
         try:
@@ -272,19 +282,36 @@ class Vault:
                     )
                 )
         candidates = kept
+        try:
+            record = _read_record(self.folder / _RECORD_NAME)
+        except (VaultStateError, OSError, MemoryError) as exc:
+            self.warnings.append(
+                "the record of uploaded files cannot be used: "
+                + _reason(exc)
+            )
+            record = {}
+        broken = set(broken_paths)
         work = self.folder / "work"
         new_files = dict(index.files)
         done: list[str] = []
+        unchanged: list[str] = []
+        new_rows: dict[str, tuple[int, int, int, int]] = {}
         sent_ids: list[str] = []
         sending_index = False
         try:
             for counter, (src_path, stored) in enumerate(candidates):
+                if not again and _is_unchanged(
+                    src_path, index.files.get(stored), broken, record
+                ):
+                    unchanged.append(stored)
+                    continue
                 local = work / f"enc-{counter}.cvlt"
                 while os.path.lexists(local):
                     counter += 1
                     local = work / f"enc-{counter}.cvlt"
                 try:
-                    meta = encrypt_file(
+                    started_ns = time.time_ns()
+                    meta, observed = encrypt_file_observed(
                         src_path, local, self.master_key, stored
                     )
                     new_id = file_id(local)
@@ -312,6 +339,9 @@ class Vault:
                     except OSError:
                         pass
                     raise
+                row = _record_row(observed, started_ns)
+                if row is not None:
+                    new_rows[new_id] = row
                 try:
                     os.unlink(local)
                 except OSError:
@@ -324,8 +354,8 @@ class Vault:
                 )
                 done.append(stored)
             if not done:
-                self._add_missing_warnings(missing_paths, done)
-                return Report(done, skipped, failed)
+                self._add_broken_warnings(broken_paths, done)
+                return Report(done, skipped, failed, unchanged)
             names = self.remote.names("index")
             now = _parse_index_names(names)
             if not now or max(now) != highest:
@@ -398,8 +428,22 @@ class Vault:
                     if pair[0] > new_generation
                 ],
             )
+            stored_ids = {e.object_id for e in new_index.files.values()}
+            merged = {
+                oid: row
+                for oid, row in record.items()
+                if oid in stored_ids
+            }
+            merged.update(new_rows)
+            try:
+                _write_record(self.folder / _RECORD_NAME, merged)
+            except OSError as exc:
+                self.warnings.append(
+                    "the record of uploaded files could not be saved: "
+                    + _reason(exc)
+                )
             self._cleanup_after_upload(index, new_index, done)
-            self._add_missing_warnings(missing_paths, done)
+            self._add_broken_warnings(broken_paths, done)
         except BaseException:
             if not sending_index:
                 failures = 0
@@ -413,7 +457,7 @@ class Vault:
                     else:
                         failures = 0
             raise
-        return Report(done, skipped, failed)
+        return Report(done, skipped, failed, unchanged)
 
     def _cleanup_after_upload(
         self, old_index: Index, new_index: Index, done: list[str]
@@ -741,28 +785,33 @@ class Vault:
             raise first_error
         raise VaultStateError("no readable index in the cloud")
 
-    def _missing_paths(self, index: Index) -> list[str]:
-        """Return sorted paths whose object is not in ``objects/``."""
-        present = set(self.remote.names("objects"))
-        return sorted(
-            entry.path
-            for entry in index.files.values()
-            if f"{entry.object_id}.cvlt" not in present
-        )
+    def _broken_paths(self, index: Index) -> dict[str, str]:
+        """Return ``{stored path: reason}`` for broken objects, sorted."""
+        sizes = self.remote.sizes("objects")
+        broken: dict[str, str] = {}
+        for entry in sorted(index.files.values(), key=lambda e: e.path):
+            name = f"{entry.object_id}.cvlt"
+            if name not in sizes:
+                broken[entry.path] = "missing in the cloud"
+            elif sizes[name] != encrypted_size(
+                entry.path, entry.size, entry.mtime_ns
+            ):
+                broken[entry.path] = "wrong size in the cloud"
+        return broken
 
-    def _warn_missing_objects(self, index: Index) -> None:
-        """Warn about stored files whose object is not in the cloud."""
-        for path in self._missing_paths(index):
-            self.warnings.append(f"missing in the cloud: {path}")
+    def _warn_broken_objects(self, index: Index) -> None:
+        """Warn about stored files whose object is missing or wrong."""
+        for path, reason in self._broken_paths(index).items():
+            self.warnings.append(f"{reason}: {path}")
 
-    def _add_missing_warnings(
-        self, missing_paths: list[str], done: list[str]
+    def _add_broken_warnings(
+        self, broken_paths: dict[str, str], done: list[str]
     ) -> None:
-        """Add missing-object warnings for paths not sent in this run."""
+        """Add broken-object warnings for paths not sent in this run."""
         sent = set(done)
-        for path in missing_paths:
+        for path, reason in broken_paths.items():
             if path not in sent:
-                self.warnings.append(f"missing in the cloud: {path}")
+                self.warnings.append(f"{reason}: {path}")
 
 
 def create_vault(
@@ -1022,7 +1071,7 @@ def _is_valid_unfinished(value: Any) -> bool:
     return True
 
 
-def _read_json_file(path: Path) -> Any:
+def _read_json_file(path: Path, max_size: int = _MAX_JSON_SIZE) -> Any:
     """Read a small JSON file, raising ``VaultStateError`` on any problem."""
     try:
         fd = open_regular(path, VaultStateError)
@@ -1032,11 +1081,11 @@ def _read_json_file(path: Path) -> Any:
         chunks: list[bytes] = []
         total = 0
         while True:
-            chunk = os.read(fd, min(8192, _MAX_JSON_SIZE + 1 - total))
+            chunk = os.read(fd, min(8192, max_size + 1 - total))
             if not chunk:
                 break
             total += len(chunk)
-            if total > _MAX_JSON_SIZE:
+            if total > max_size:
                 raise VaultStateError(f"{path.name} is too large")
             chunks.append(chunk)
     finally:
@@ -1094,6 +1143,100 @@ def _read_state(path: Path) -> dict[str, Any]:
     ):
         raise VaultStateError("invalid state")
     return document
+
+
+def _read_record(path: Path) -> dict[str, tuple[int, int, int, int]]:
+    """Read and validate ``uploaded.json``, or ``{}`` if it is missing."""
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return {}
+    except OSError as exc:
+        raise VaultStateError("cannot read uploaded.json") from exc
+    document = _read_json_file(path, _MAX_RECORD_SIZE)
+    if not isinstance(document, dict) or set(document) != {
+        "files",
+        "format",
+        "version",
+    }:
+        raise VaultStateError("invalid record of uploaded files")
+    if (
+        document["format"] != "cloudvault-uploaded"
+        or not _is_int(document["version"])
+        or document["version"] != 1
+        or not isinstance(document["files"], list)
+    ):
+        raise VaultStateError("invalid record of uploaded files")
+    result: dict[str, tuple[int, int, int, int]] = {}
+    for row in document["files"]:
+        if not isinstance(row, list) or len(row) != 5:
+            raise VaultStateError("invalid record of uploaded files")
+        object_id, ino, size, mtime_ns, ctime_ns = row
+        if (
+            not _is_lower_hex32(object_id)
+            or object_id in result
+            or not _is_int(ino)
+            or not _is_int(size)
+            or ino < 0
+            or size < 0
+            or not _is_int(mtime_ns)
+            or not _is_int(ctime_ns)
+        ):
+            raise VaultStateError("invalid record of uploaded files")
+        result[object_id] = (ino, size, mtime_ns, ctime_ns)
+    return result
+
+
+def _write_record(
+    path: Path, rows: dict[str, tuple[int, int, int, int]]
+) -> None:
+    """Write ``uploaded.json`` atomically, sorted by object id."""
+    _write_json_file(
+        path,
+        {
+            "files": [
+                [object_id, *rows[object_id]] for object_id in sorted(rows)
+            ],
+            "format": "cloudvault-uploaded",
+            "version": 1,
+        },
+    )
+
+
+def _record_row(
+    info: os.stat_result | None, started_ns: int
+) -> tuple[int, int, int, int] | None:
+    """Return a record row for ``info``, or ``None`` if unreliable."""
+    if info is None:
+        return None
+    if info.st_ctime_ns % _COARSE_CTIME_NS == 0:
+        return None
+    if started_ns - info.st_ctime_ns < _MIN_CTIME_AGE_NS:
+        return None
+    return (info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _is_unchanged(
+    source: Path,
+    entry: IndexEntry | None,
+    missing: set[str],
+    record: dict[str, tuple[int, int, int, int]],
+) -> bool:
+    """Return whether ``source`` matches its index entry and record."""
+    if entry is None or entry.path in missing:
+        return False
+    row = record.get(entry.object_id)
+    if row is None:
+        return False
+    try:
+        info = os.lstat(source)
+    except OSError:
+        return False
+    if not stat.S_ISREG(info.st_mode):
+        return False
+    if (info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns) != row:
+        return False
+    return entry.size == info.st_size and entry.mtime_ns == info.st_mtime_ns
 
 
 def _reject_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:

@@ -8,5 +8,7 @@ key*.json
 .cloudvault-*
 recovery*.txt
 vault-data/
+state.json
+uploaded.json
 .env
 .env.*

@@ -126,6 +126,14 @@ def _fake_names(self, folder):
     )
 
 
+def _fake_sizes(self, folder):
+    base = _fake_resolve(_fake_base(self), folder)
+    return {
+        name: (base / name).stat().st_size
+        for name in _fake_names(self, folder)
+    }
+
+
 def _fake_is_empty(self):
     base = _fake_base(self)
     if not base.is_dir():
@@ -139,6 +147,7 @@ _FAKE_METHODS = {
     "size": _fake_size,
     "delete": _fake_delete,
     "names": _fake_names,
+    "sizes": _fake_sizes,
     "is_empty": _fake_is_empty,
 }
 

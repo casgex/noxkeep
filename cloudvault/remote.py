@@ -175,6 +175,42 @@ class Remote:
         ]
         return sorted(found)
 
+    def sizes(self, folder: str) -> dict[str, int]:
+        """Return ``{name: size}`` for files directly in ``folder``.
+
+        A size of -1 means unknown; a name seen twice with different
+        sizes also maps to -1.
+        """
+        result = self._run(
+            "lsjson",
+            ["--files-only", "--no-modtime", "--no-mimetype"],
+            [self._address(folder)],
+        )
+        if result.returncode in _NOT_FOUND_CODES:
+            return {}
+        try:
+            data = json.loads(result.stdout.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError, RecursionError) as exc:
+            raise RemoteError("invalid rclone output") from exc
+        if not isinstance(data, list):
+            raise RemoteError("invalid rclone output")
+        found: dict[str, int] = {}
+        for item in data:
+            if (
+                not isinstance(item, dict)
+                or not isinstance(item.get("Name"), str)
+                or not _is_int(item.get("Size"))
+                or item["Size"] < -1
+            ):
+                raise RemoteError("invalid rclone output")
+            name = item["Name"]
+            size = item["Size"]
+            if name in found and found[name] != size:
+                found[name] = -1
+            elif name not in found:
+                found[name] = size
+        return found
+
     def is_empty(self) -> bool:
         """Return whether the target holds nothing.
 

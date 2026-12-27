@@ -163,6 +163,7 @@ def _print_report(
     verb: str,
     report: object,
     warnings: list[str],
+    unchanged: list[str] | None = None,
 ) -> int:
     """Print a report and its warnings; return 1 if any file failed."""
     done = report.done
@@ -182,11 +183,18 @@ def _print_report(
         )
     for warning in warnings:
         _write_line(sys.stderr, f"warning: {_escape_text(warning)}")
-    _write_line(
-        stream_stdout,
-        f"{len(done)} {verb}, {len(skipped)} skipped, "
-        f"{len(failed)} failed",
-    )
+    if unchanged is not None:
+        _write_line(
+            stream_stdout,
+            f"{len(done)} {verb}, {len(unchanged)} unchanged, "
+            f"{len(skipped)} skipped, {len(failed)} failed",
+        )
+    else:
+        _write_line(
+            stream_stdout,
+            f"{len(done)} {verb}, {len(skipped)} skipped, "
+            f"{len(failed)} failed",
+        )
     return 1 if failed else 0
 
 
@@ -249,8 +257,12 @@ def _run_upload(args: argparse.Namespace) -> int:
     passphrase = getpass.getpass("Passphrase: ")
     vault = open_vault(_vault_folder(args), passphrase)
     with _print_warnings_on_error(vault):
-        report = vault.upload(Path(args.source), stored_as=args.stored_as)
-    return _print_report(sys.stdout, "uploaded", report, vault.warnings)
+        report = vault.upload(
+            Path(args.source), stored_as=args.stored_as, again=args.again
+        )
+    return _print_report(
+        sys.stdout, "uploaded", report, vault.warnings, report.unchanged
+    )
 
 
 def _run_list(args: argparse.Namespace) -> int:
@@ -326,6 +338,11 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="NAME",
         default=None,
         help="name to store the source under",
+    )
+    upload_parser.add_argument(
+        "--again",
+        action="store_true",
+        help="send all files again, also unchanged ones",
     )
 
     subparsers.add_parser("list", help="list files in the vault")

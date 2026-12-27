@@ -71,6 +71,19 @@ def max_encrypted_size(size: int) -> int:
     return 97 + _METADATA_MAX + padded + 16 * num_chunks
 
 
+def encrypted_size(path: str, size: int, mtime_ns: int) -> int:
+    """Return the exact size of the encrypted file for ``path``."""
+    padded = padded_size(size)
+    num_chunks = (padded + _CHUNK_SIZE - 1) // _CHUNK_SIZE
+    return (
+        97
+        + len(_padded_metadata_bytes(path, size, mtime_ns))
+        + 16
+        + padded
+        + 16 * num_chunks
+    )
+
+
 def _wait_for_coarse_ctime(fd: int):
     """Return ``os.fstat(fd)``, waiting out a recent whole-second ctime.
 
@@ -102,10 +115,33 @@ def _wait_for_coarse_ctime(fd: int):
     return new_info
 
 
+_RELIABLE_FILE_SYSTEMS = frozenset({"btrfs", "ext4", "xfs", "f2fs"})
+
+
 def encrypt_file(
     source: Path, target: Path, master_key: bytes, stored_path: str
 ) -> Metadata:
     """Encrypt ``source`` to ``target`` and return its metadata."""
+    return _encrypt(source, target, master_key, stored_path, observe=False)[0]
+
+
+def encrypt_file_observed(
+    source: Path, target: Path, master_key: bytes, stored_path: str
+) -> tuple[Metadata, os.stat_result | None]:
+    """Encrypt and return metadata and the initial stat, if reliable."""
+    return _encrypt(source, target, master_key, stored_path, observe=True)
+
+
+def _encrypt(
+    source: Path,
+    target: Path,
+    master_key: bytes,
+    stored_path: str,
+    *,
+    observe: bool,
+) -> tuple[Metadata, os.stat_result | None]:
+    """Encrypt ``source`` to ``target``; return metadata and, when
+    ``observe`` is set and the change time is reliable, its stat."""
     master_key = _validate_master_key(master_key)
     if not isinstance(stored_path, str):
         raise ValueError("stored path must be a string")
@@ -116,6 +152,7 @@ def encrypt_file(
     tmp_name: str | None = None
     tmp_fd: int | None = None
     try:
+        reliable = observe and _settle(fd)
         info = _wait_for_coarse_ctime(fd)
         _check_not_same_file(info, target)
         initial_size = info.st_size
@@ -158,9 +195,56 @@ def encrypt_file(
         raise
     finally:
         os.close(fd)
-    return Metadata(
-        path=stored_path, size=initial_size, mtime_ns=initial_mtime_ns
+    return (
+        Metadata(
+            path=stored_path, size=initial_size, mtime_ns=initial_mtime_ns
+        ),
+        info if reliable else None,
     )
+
+
+def _settle(fd: int) -> bool:
+    """Sync ``fd`` if its file system has reliable change times.
+
+    After ``fsync`` the next write through a memory mapping changes
+    the change time again, so a stat taken afterwards can be trusted
+    only if the sync succeeded on a reliable file system.
+    """
+    if _file_system(fd) not in _RELIABLE_FILE_SYSTEMS:
+        return False
+    try:
+        os.fsync(fd)
+    except OSError:
+        return False
+    return True
+
+
+def _file_system(fd: int) -> str | None:
+    """Return the type of the mount holding the open file ``fd``."""
+    try:
+        with open(f"/proc/self/fdinfo/{fd}", "rb") as handle:
+            fdinfo = handle.read()
+        with open("/proc/self/mountinfo", "rb") as handle:
+            mountinfo = handle.read()
+    except OSError:
+        return None
+    for line in fdinfo.split(b"\n"):
+        if line.startswith(b"mnt_id:"):
+            return _mount_type(mountinfo, line[7:].strip())
+    return None
+
+
+def _mount_type(mountinfo: bytes, mount_id: bytes) -> str | None:
+    """Return the file system type of ``mount_id`` in ``mountinfo``.
+
+    Works on bytes and splits only at newline and space: the kernel
+    escapes these two in mount names, but no other separators.
+    """
+    for line in mountinfo.split(b"\n"):
+        mount, separator, source = line.partition(b" - ")
+        if separator and mount.split(b" ")[0] == mount_id:
+            return os.fsdecode(source.split(b" ")[0])
+    return None
 
 
 def read_metadata(source: Path, master_key: bytes) -> Metadata:
