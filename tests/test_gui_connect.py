@@ -40,7 +40,8 @@ INTRO = (
     "rclone is the program that CloudVault uses for the transfer. "
     "It keeps the access in its settings on this computer. You can "
     "take the access back at any time in your Microsoft or Google "
-    "account."
+    "account. With Google, CloudVault may then not find your vault "
+    "any more."
 )
 ONEDRIVE_LABEL = (
     "Ready after one sign-in. Microsoft asks if rclone may read and "
@@ -61,6 +62,22 @@ GOOGLE_WAIT_TEXT = (
 DRIVE_TEXT = (
     "Your account has several drives. Take the one called OneDrive, "
     "unless you know that you need another one."
+)
+RENEW_TEXT = (
+    "The sign-in to your cloud account {account} has ended. "
+    "Your files in the cloud are still there.\n\n"
+    "Sign in again with the same account as before. "
+    "Your browser opens for this; CloudVault never sees "
+    "your password.\n\n"
+    "Only the access is renewed. Nothing else in the "
+    "settings of rclone changes."
+)
+RENEW_WAIT_TEXT = (
+    "Your browser opens now. Sign in there and agree. "
+    "Then come back to this window.\n\n"
+    "If an error appears there instead, press Cancel. "
+    "If Google says that the client was deleted, "
+    "restore it first in the Google Cloud console."
 )
 
 
@@ -797,6 +814,128 @@ class ConnectPageTests(unittest.TestCase):
         self.assertEqual(
             widget(self.page, QLabel, "waitLabel").text(),
             GOOGLE_WAIT_TEXT)
+
+    # View 5: sign in again
+
+    def test_show_renewal_view_title_text_and_buttons(self):
+        self.assertEqual(self.views().count(), 6)
+        self.page.show_renewal("alice@example.test")
+        self.assertEqual(self.views().currentIndex(), 5)
+        self.assertEqual(
+            widget(self.page, QLabel, "titleLabel").text(),
+            "Sign in again")
+        self.assertEqual(
+            widget(self.page, QLabel, "renewLabel").text(),
+            RENEW_TEXT.format(account="alice@example.test"))
+        self.assertEqual(
+            widget(self.page, QPushButton, "renewButton").text(),
+            "Sign in again")
+        self.assertEqual(
+            widget(self.page, QPushButton, "renewBackButton").text(),
+            "Back")
+
+    def test_show_renewal_keeps_banner_text(self):
+        self.page.show_problem("Still here")
+        self.page.show_renewal("bob@example.test")
+        self.assertEqual(self.views().currentIndex(), 5)
+        self.assertEqual(self.banner().text(), "Still here")
+
+    def test_show_renewal_account_with_bold_markup_shown_as_is(self):
+        self.page.show_renewal("a<b>z")
+        text = widget(self.page, QLabel, "renewLabel").text()
+        self.assertIn("a<b>z", text)
+        self.assertEqual(text, RENEW_TEXT.format(account="a<b>z"))
+
+    def test_show_renewal_escapes_the_account(self):
+        self.page.show_renewal("a\u202eb")
+        self.assertNotIn(
+            "\u202e", widget(self.page, QLabel, "renewLabel").text())
+
+    def test_show_renewal_empty_account(self):
+        self.page.show_renewal("")
+        self.assertEqual(self.views().currentIndex(), 5)
+        self.assertEqual(
+            widget(self.page, QLabel, "renewLabel").text(),
+            RENEW_TEXT.format(account=""))
+
+    def test_renew_button_sends_once_and_clears_banner(self):
+        got = self.collect("renew_wanted")
+        self.page.show_renewal("alice@example.test")
+        self.page.show_problem("Clear me")
+        widget(self.page, QPushButton, "renewButton").click()
+        self.assertEqual(got, [()])
+        self.assertEqual(self.banner().text(), "")
+
+    def test_renew_back_button_sends_back_wanted(self):
+        renew = self.collect("renew_wanted")
+        back = self.collect("back_wanted")
+        self.page.show_renewal("alice@example.test")
+        widget(self.page, QPushButton, "renewBackButton").click()
+        self.assertEqual(renew, [])
+        self.assertEqual(back, [()])
+
+    def test_show_choice_after_renew_button_goes_to_view5(self):
+        self.page.show_renewal("alice@example.test")
+        widget(self.page, QPushButton, "renewButton").click()
+        self.page.show_problem("Still here")
+        self.page.show_choice()
+        self.assertEqual(self.views().currentIndex(), 5)
+        self.assertEqual(self.banner().text(), "Still here")
+
+    def test_show_error_after_renew_button_goes_to_view5(self):
+        self.page.show_renewal("alice@example.test")
+        widget(self.page, QPushButton, "renewButton").click()
+        self.page.show_error("Renewal failed")
+        self.assertEqual(self.views().currentIndex(), 5)
+        self.assertEqual(self.banner().text(), "Renewal failed")
+        self.assertFalse(self.banner().isHidden())
+
+    def test_show_choice_onedrive_then_google_then_renewal(self):
+        widget(self.page, QPushButton, "onedriveButton").click()
+        self.page.show_choice()
+        self.assertEqual(self.views().currentIndex(), 0)
+        self.step2()
+        widget(self.page, QPushButton, "signInButton").click()
+        self.page.show_choice()
+        self.assertEqual(self.views().currentIndex(), 4)
+        self.page.show_renewal("alice@example.test")
+        widget(self.page, QPushButton, "renewButton").click()
+        self.page.show_choice()
+        self.assertEqual(self.views().currentIndex(), 5)
+
+    def test_show_error_onedrive_then_google_then_renewal(self):
+        widget(self.page, QPushButton, "onedriveButton").click()
+        self.page.show_error("OneDrive failed")
+        self.assertEqual(self.views().currentIndex(), 0)
+        self.assertEqual(self.banner().text(), "OneDrive failed")
+        self.step2()
+        widget(self.page, QPushButton, "signInButton").click()
+        self.page.show_error("Google failed")
+        self.assertEqual(self.views().currentIndex(), 4)
+        self.assertEqual(self.banner().text(), "Google failed")
+        self.page.show_renewal("alice@example.test")
+        widget(self.page, QPushButton, "renewButton").click()
+        self.page.show_error("Renewal failed")
+        self.assertEqual(self.views().currentIndex(), 5)
+        self.assertEqual(self.banner().text(), "Renewal failed")
+
+    def test_set_browser_opened_after_renew_button(self):
+        self.page.show_renewal("alice@example.test")
+        widget(self.page, QPushButton, "renewButton").click()
+        self.page.show_waiting()
+        self.page.show_url("https://example.test/signin")
+        self.page.set_browser_opened(True)
+        self.assertEqual(
+            widget(self.page, QLabel, "waitLabel").text(),
+            RENEW_WAIT_TEXT)
+        self.page.set_browser_opened(False)
+        self.assertEqual(
+            widget(self.page, QLabel, "waitLabel").text(),
+            "The browser could not be opened.")
+        self.page.set_browser_opened(True)
+        self.assertEqual(
+            widget(self.page, QLabel, "waitLabel").text(),
+            RENEW_WAIT_TEXT)
 
     # Cancelling / too late
 

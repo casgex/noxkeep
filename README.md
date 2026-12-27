@@ -124,7 +124,7 @@ The commands use the same accounts. Without the window, run `rclone config` in a
 
 - rclone gets access to all files in your OneDrive, not only to those of CloudVault. You can take the access back in your Microsoft account. If you cancel in the window, also close the sign-in page in the browser; if you had agreed there already, take the access back too.
 - rclone keeps the access in its configuration file, usually `~/.config/rclone/rclone.conf`. Never share that file.
-- The sign-in ends if rclone is not used for 90 days. Renew it with `rclone config reconnect onedrive:`.
+- The sign-in ends if rclone is not used for 90 days. See [Sign in again](#sign-in-again).
 - Files that an upload replaces go to the recycle bin of OneDrive. They are encrypted, but can use space until OneDrive empties it.
 - Do not rename, move or delete anything inside the cloud folder.
 
@@ -148,12 +148,27 @@ After that, create the vault:
 - With the scope `drive.file`, rclone can only reach files it created itself, with this ID. **If the ID is gone, rclone cannot see the vault any more**, not even after a new sign-in with another ID. So never delete the ID or its Google Cloud project.
 - On a new computer, use the same ID again. Google shows a client secret only once; if you do not have it any more, open the ID under [Clients](https://console.cloud.google.com/auth/clients) and press "Add secret". The window shows these steps when you open an existing vault.
 - Google deletes an ID that was not used for 6 months. It sends an email 30 days before. An upload or a restore now and then should prevent this; a deleted ID can usually be restored for 30 days. The files stay in your Google Drive in any case: you can download the vault folder on the website of Google Drive.
-- An ID from before, whose Google app is in "Testing", works too, but its sign-in ends after a week. Renew it with `rclone config reconnect gdrive:`. A new ID does not see the files of the old one.
+- An ID from before, whose Google app is in "Testing", works too, but its sign-in ends after a week. See [Sign in again](#sign-in-again). A new ID does not see the files of the old one.
 - rclone keeps the access and the client secret in its configuration file, usually `~/.config/rclone/rclone.conf`. Never share that file. `rclone config` also shows them on the screen.
-- You can take the access back in your Google account. If you cancel in the window, also close the sign-in page in the browser; if you had agreed there already, take the access back too.
+- **Do not take the access back in your Google account while you need the vault.** The help of rclone says that the permission for the files made with this ID then ends too, and Google does not say if a new sign-in brings it back. Your files stay in Google Drive, and you can still download the vault folder on its website.
+- If you cancel in the window, also close the sign-in page in the browser.
 - Do not rename, move or delete anything inside the cloud folder.
 
-The automatic tests use a stand-in for Google. In a small trial with the real Google, the guide in the window, creating a vault and an upload worked.
+The automatic tests use a stand-in for Google. In small trials with the real Google, the guide in the window, creating a vault, an upload and signing in again worked.
+
+## Sign in again
+
+The access to a cloud account can end: after a long time without use, after a new password, or if you took it back. Your files in the cloud stay as they are. If you took it back at Google, signing in again may not be enough, see [Google Drive](#google-drive).
+
+The window then shows "Sign in again" when it reads the list, uploads or restores. You sign in through the browser with the same account as before. CloudVault first checks that your vault is in that account, and only then replaces the access in the settings of rclone. Nothing else there changes. This works for OneDrive and Google Drive.
+
+If you do not use the window for 10 minutes during the sign-in, the sign-in is cancelled and your vault locks. Unlock it and sign in again.
+
+If the access ended during a restore, press Restore again after the sign-in; files that are already there count as failed then, unless you let them be replaced.
+
+The commands say what to do: `rclone config reconnect gdrive:` in a terminal. The same is needed for other clouds, and while you create a vault or open one with the recovery code.
+
+If Google says that the client was deleted, restore it first, see [Google Drive](#google-drive).
 
 ## On a new computer
 
@@ -223,7 +238,7 @@ with TemporaryDirectory() as tmp:
 |---|---|
 | `cloudvault/__init__.py` | Package marker with a short description. |
 | `cloudvault/gui/` | The window: `app.py` is the main window, the others are its screens and helpers. |
-| `cloudvault/accounts.py` | Connects a cloud account with rclone, used by the window. |
+| `cloudvault/accounts.py` | Connects a cloud account with rclone, or signs in to it again; used by the window. |
 | `cloudvault/control.py` | Progress and Cancel, used by the window. |
 | `cloudvault/_text.py` | Makes names safe to show. |
 | `cloudvault/_files.py` | Low-level helpers for safe file replacement. |

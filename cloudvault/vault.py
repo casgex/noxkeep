@@ -27,9 +27,11 @@ from cloudvault.container import (
     encrypted_size,
     encrypt_file_observed,
     max_encrypted_size,
+    read_metadata,
 )
 from cloudvault.control import Control
 from cloudvault.errors import (
+    AccessEndedError,
     CancelledError,
     FormatError,
     RemoteError,
@@ -40,7 +42,14 @@ from cloudvault.errors import (
     VaultError,
     VaultStateError,
 )
-from cloudvault.index import Index, IndexEntry, file_id, read_index, write_index
+from cloudvault.index import (
+    Index,
+    IndexEntry,
+    file_id,
+    index_key,
+    read_index,
+    write_index,
+)
 from cloudvault.keys import (
     KdfParams,
     _passphrase_for_creation,
@@ -72,6 +81,8 @@ class Report:
     skipped: list[tuple[str, str]]
     failed: list[tuple[str, str]]
     unchanged: list[str] = field(default_factory=list)
+    # Why a restore could not go on, if the access to the cloud ended.
+    access_ended: AccessEndedError | None = None
 
 
 @dataclass(frozen=True)
@@ -122,6 +133,14 @@ class Vault:
         else:
             self.vault_id = vault_id_value
         self.warnings: list[str] = []
+
+    def owns_index(self, path: Path) -> bool:
+        """Return whether the file at ``path`` is an index of this vault."""
+        try:
+            read_metadata(path, index_key(self.master_key))
+        except VaultError:
+            return False
+        return True
 
     def list_files(
         self, *, control: Control | None = None
@@ -675,6 +694,7 @@ class Vault:
             protected.append(self.remote.local_path)
         ctl.plan(len(selected), sum(e.size for e in selected))
         remote_errors = 0
+        ended: AccessEndedError | None = None
         try:
             for position, entry in enumerate(selected):
                 ctl.start_file(entry.path, entry.size)
@@ -722,6 +742,8 @@ class Vault:
                     failed.append((entry.path, _reason(exc)))
                     remote_errors += 1
                     ctl.finish_file()
+                    if isinstance(exc, AccessEndedError):
+                        ended = exc
                     if remote_errors >= 3:
                         for remaining in selected[position + 1:]:
                             ctl.start_file(remaining.path, remaining.size)
@@ -744,6 +766,7 @@ class Vault:
                 else:
                     done.append(entry.path)
                     remote_errors = 0
+                    ended = None
                     ctl.finish_file()
             ctl.commit()
         except Exception as exc:
@@ -754,7 +777,7 @@ class Vault:
             if isinstance(exc, CancelledError):
                 raise cancelled from None
             raise cancelled from exc
-        return Report(done, [], failed)
+        return Report(done, [], failed, access_ended=ended)
 
     # -- walking ---------------------------------------------------------
 

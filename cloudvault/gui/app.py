@@ -25,9 +25,19 @@ from PySide6.QtWidgets import (
 )
 
 from cloudvault._text import escape_text
-from cloudvault.accounts import GOOGLE, ONEDRIVE, SignIn
+from cloudvault.accounts import (
+    GOOGLE,
+    ONEDRIVE,
+    Renewal,
+    SignIn,
+    can_renew,
+)
 from cloudvault.control import Control
-from cloudvault.errors import CancelledError, UnsafePathError
+from cloudvault.errors import (
+    AccessEndedError,
+    CancelledError,
+    UnsafePathError,
+)
 from cloudvault.gui.connect import ConnectPage
 from cloudvault.gui.files import FilesPage
 from cloudvault.gui.menu import MenuError, add_entry, remove_entry
@@ -62,6 +72,12 @@ _USE = frozenset(
         QEvent.Type.TouchUpdate,
         QEvent.Type.DragMove,
     }
+)
+
+_ENDED_RESTORE = (
+    "The sign-in ended before all files were restored. Press Restore to try "
+    "again. Files that are already there then count as failed, unless you "
+    "let them be replaced."
 )
 
 
@@ -116,6 +132,28 @@ def _clear_marker(folder: Path) -> None:
         os.unlink(folder / _MARKER)
     except OSError:
         pass
+
+
+def _look_at_access(
+    work: Callable[[Control], Any], target: str
+) -> Callable[[Control], Any]:
+    """Return ``work`` that also notes if an ended access can be renewed.
+
+    This asks rclone, so it must not happen in the thread of the window.
+    """
+
+    def run(control: Control) -> Any:
+        try:
+            result = work(control)
+        except AccessEndedError as exc:
+            exc.renewable = can_renew(target)
+            raise
+        ended = getattr(result, "access_ended", None)
+        if ended is not None:
+            ended.renewable = can_renew(target)
+        return result
+
+    return run
 
 
 def _covered(
@@ -180,6 +218,8 @@ class MainWindow(QMainWindow):
         self._form: QWidget | None = None
         self._targets: Task | None = None
         self._sign_in: SignIn | None = None
+        # Whether to lock as soon as the sign-in has ended.
+        self._lock_next = False
         self._stack = QStackedWidget()
         self.setCentralWidget(self._stack)
         self._progress_timer = QTimer(self)
@@ -255,21 +295,62 @@ class MainWindow(QMainWindow):
 
     def show_connect(self) -> None:
         """Show the screen to connect a cloud account."""
+
+        def connected(name: str) -> None:
+            self._show(self._form)
+            self._form.use_account(name)
+
         page = ConnectPage(existing=self._form.recover)
         page.back_wanted.connect(lambda: self._show(self._form))
         page.start_wanted.connect(
-            lambda: self.connect_account(SignIn(ONEDRIVE))
+            lambda: self.connect_account(SignIn(ONEDRIVE), connected)
         )
         page.google_wanted.connect(
             lambda number, secret: self.connect_account(
-                SignIn(GOOGLE, number, secret)
+                SignIn(GOOGLE, number, secret), connected
             )
         )
         page.page_wanted.connect(self._open_page)
+        self._show_connect_page(page)
+
+    def _show_connect_page(self, page: ConnectPage) -> None:
+        """Show a page that leads to a sign-in in the browser."""
         page.cancel_wanted.connect(self.cancel)
         page.browser_wanted.connect(self._open_browser)
         page.drive_chosen.connect(self._choose_drive)
         self._show(page)
+
+    def _offer_renewal(
+        self,
+        error: BaseException | None,
+        again: Callable[[], None],
+        back: Callable[[], None],
+    ) -> bool:
+        """Show how to sign in again, if that is what ``error`` needs.
+
+        Goes on with ``again`` after that, or with ``back`` without it.
+        Returns whether the page is shown.
+        """
+        target = self.vault.remote.target
+        account = target.partition(":")[0]
+        if (
+            not isinstance(error, AccessEndedError)
+            or not error.renewable
+            # The place can also be a kind of filter over another account.
+            or error.account not in (None, account)
+        ):
+            return False
+        page = ConnectPage()
+        page.back_wanted.connect(back)
+        page.renew_wanted.connect(
+            lambda: self.connect_account(
+                Renewal(target, self.vault.owns_index),
+                lambda _name: again(),
+            )
+        )
+        page.show_renewal(account)
+        self._show_connect_page(page)
+        return True
 
     def show_files(self) -> None:
         """Show the list of files."""
@@ -372,6 +453,7 @@ class MainWindow(QMainWindow):
         if self.vault is not None:
             # A refused operation keeps the warnings of the one before.
             self.vault.warnings = []
+            work = _look_at_access(work, self.vault.remote.target)
         self.task = Task(work, finished, self)
         self._progress_timer.start()
         self.task.start()
@@ -379,6 +461,13 @@ class MainWindow(QMainWindow):
     def _finished(self, task: Task, done: Callable[[Task], None]) -> None:
         """Go on after a task, or end the program if that is wanted."""
         self.task = None
+        if (
+            self._sign_in is not None
+            and self.vault is not None
+            and _now() - self._last_use >= self._lock_after
+        ):
+            # It ended before the timer noticed that nobody is here.
+            self._lock_next = True
         self._last_use = _now()
         self._progress_timer.stop()
         if self._question is not None:
@@ -401,6 +490,11 @@ class MainWindow(QMainWindow):
             else:
                 self.close()
                 return
+        if self._lock_next:
+            self._lock_next = False
+            self._sign_in = None
+            self.lock()
+            return
         done(task)
 
     def _show_progress(self) -> None:
@@ -433,8 +527,10 @@ class MainWindow(QMainWindow):
         if self.task is not None:
             self.task.control.skip_clean_up()
 
-    def connect_account(self, sign_in: SignIn) -> None:
-        """Sign in to a cloud account in the browser."""
+    def connect_account(
+        self, sign_in: SignIn, connected: Callable[[str], None]
+    ) -> None:
+        """Sign in in the browser; then call ``connected`` with the name."""
         if self.task is not None:
             return
         page = self.page
@@ -448,10 +544,12 @@ class MainWindow(QMainWindow):
             elif task.error is not None:
                 page.show_error(describe_error(task.error))
             else:
-                self._show(self._form)
-                self._form.use_account(task.result)
+                connected(task.result)
 
+        outcome = self._outcome
         self._start("", sign_in.run, done)
+        # The user must still hear of it if the window locks now.
+        self._outcome = outcome
 
     def _open_browser(self, url: str) -> None:
         """Open the sign-in in the browser of the user."""
@@ -566,6 +664,7 @@ class MainWindow(QMainWindow):
             self._files.set_warnings(self._warnings)
             if task.error is not None:
                 self._files.show_error(describe_error(task.error))
+                self._offer_renewal(task.error, self.refresh, self.show_files)
                 return
             self.entries = task.result
             self._files.show_error("")
@@ -627,13 +726,23 @@ class MainWindow(QMainWindow):
             title = f"{word} finished"
             if report.failed:
                 title += ", but not everything worked"
-            self._show_result(
-                title,
-                summary(report, upload=upload),
-                "",
-                _details(report, warnings),
-                upload,
-            )
+            text = summary(report, upload=upload)
+            details = _details(report, warnings)
+            form = self._form
+
+            def finished() -> None:
+                self._show_result(title, text, "", details, upload)
+
+            def go_on() -> None:
+                self._show(form)
+                form.show_error(_ENDED_RESTORE)
+
+            if form is not None and self._offer_renewal(
+                report.access_ended, go_on, finished
+            ):
+                self._outcome = f"{title}\n{text}"
+            else:
+                finished()
         elif isinstance(error, CancelledError):
             report = error.report
             if upload:
@@ -654,13 +763,25 @@ class MainWindow(QMainWindow):
             self._show(form)
             form.show_error(describe_error(error))
         else:
-            self._show_result(
-                f"{word} failed",
-                "",
-                describe_error(error),
-                _details(None, warnings),
-                upload,
-            )
+            details = _details(None, warnings)
+
+            def failed() -> None:
+                self._show_result(
+                    f"{word} failed",
+                    "",
+                    describe_error(error),
+                    details,
+                    upload,
+                )
+
+            form = self._form
+            if form is None or not self._offer_renewal(
+                error, lambda: self._show(form), failed
+            ):
+                failed()
+            else:
+                # Not why: the access may be renewed when this is read.
+                self._outcome = f"{word} failed"
 
     # -- locking and closing ----------------------------------------------
 
@@ -670,7 +791,10 @@ class MainWindow(QMainWindow):
             return
         for dialog in self.findChildren(QDialog):
             dialog.close()
-        if isinstance(self.page, ResultPage) or self.page is self._form:
+        if (
+            isinstance(self.page, (ConnectPage, ResultPage))
+            or self.page is self._form
+        ):
             # It has no file names. The user may not have seen it.
             self._missed = self._outcome
         self._forget()
@@ -693,13 +817,18 @@ class MainWindow(QMainWindow):
         """
         was_open = self.vault is not None
         unused = _now() - self._last_use >= self._lock_after
-        if isinstance(self.page, ConnectPage):
+        if isinstance(self.page, ConnectPage) and self.vault is None:
             # Making an ID or signing in can take longer than this.
             if unused:
                 self._last_use = _now()
                 self._form.forget_secrets()
-        elif self.task is not None:
+        elif self.task is not None and self._sign_in is None:
             self._last_use = _now()
+        elif unused and self.task is not None:
+            # A sign-in only waits for the user, who is not here.
+            self._last_use = _now()
+            self._lock_next = True
+            self.task.control.cancel()
         elif unused:
             self._last_use = _now()
             if isinstance(self.page, CodePage):
@@ -712,7 +841,7 @@ class MainWindow(QMainWindow):
             elif isinstance(self.page, UnlockPage):
                 # It may hold a passphrase that was typed but not sent.
                 self.show_start()
-        return was_open and self.vault is None
+        return self._lock_next or (was_open and self.vault is None)
 
     def showEvent(self, event) -> None:
         """Watch the use of the window from now on."""

@@ -3,6 +3,8 @@
 Messages never contain keys, passphrases or recovery codes.
 """
 
+import shlex
+
 
 class CancelledError(Exception):
     """The operation was cancelled.
@@ -49,6 +51,36 @@ class RemoteError(VaultError):
 
 class RemoteNotFoundError(RemoteError):
     """The requested file does not exist in the cloud."""
+
+
+def renewal_command(account: str) -> str:
+    """Return the command that renews the access to ``account``."""
+    return f"rclone config reconnect {shlex.quote(account + ':')}"
+
+
+class AccessEndedError(RemoteError):
+    """The access to a cloud account has ended.
+
+    ``account`` is its name, or ``None`` if rclone did not tell. The
+    window sets ``renewable`` if it can renew the access itself.
+    """
+
+    renewable = False
+
+    def __init__(self, account: str | None) -> None:
+        """Create the error for the account that rclone names."""
+        if account is None:
+            text = (
+                "the sign-in to the cloud account has ended; renew it with "
+                '"rclone config reconnect", the name of the account and ":"'
+            )
+        else:
+            text = (
+                f"the sign-in to the cloud account {account} has ended; "
+                f'renew it with "{renewal_command(account)}"'
+            )
+        super().__init__(text)
+        self.account = account
 
 
 class VaultStateError(VaultError):

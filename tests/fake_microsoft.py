@@ -5,6 +5,7 @@ because the tests say so. It answers just what rclone asks for.
 """
 
 import datetime
+import http.client
 import json
 import ssl
 import tempfile
@@ -23,6 +24,12 @@ from cryptography.x509.oid import NameOID
 HOSTS = ("login.microsoftonline.com", "graph.microsoft.com")
 TOKEN = "made-up-access-token"
 REFRESH = "made-up-refresh-token"
+# A small vault in the cloud: the id, name and folder of each entry.
+VAULT = [
+    ("f1", "cloudvault", "root"),
+    ("f2", "index", "f1"),
+    ("f3", "000000000001.cvlt", "f2"),
+]
 
 
 def _certificate(folder: Path, hosts: tuple[str, ...]) -> Path:
@@ -68,6 +75,11 @@ class FakeMicrosoft:
         self.drives = [("drive-1", "OneDrive")]
         self.token_error = ""
         self.unusable: list[str] = []
+        # Whether the access was taken back before it ran out.
+        self.taken_back = False
+        self.vault: list[tuple[str, str, str]] = []
+        # What is in a file, by its id.
+        self.content: dict[str, bytes] = {}
         self.requests: list[str] = []
         self._temp = tempfile.TemporaryDirectory()
         self._cert = _certificate(Path(self._temp.name), self.hosts)
@@ -111,7 +123,9 @@ class FakeMicrosoft:
 
             def _answer(self, body: bytes) -> None:
                 status, data = fake.answer(self.path, body)
-                text = json.dumps(data).encode()
+                text = data
+                if not isinstance(data, bytes):
+                    text = json.dumps(data).encode()
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(text)))
@@ -144,7 +158,7 @@ class FakeMicrosoft:
         self._thread.join()
         self._temp.cleanup()
 
-    def answer(self, path: str, body: bytes) -> tuple[int, dict]:
+    def answer(self, path: str, body: bytes) -> tuple[int, dict | bytes]:
         """Return the status and the data for one request."""
         path = urllib.parse.urlsplit(path).path
         self.requests.append(path)
@@ -152,6 +166,9 @@ class FakeMicrosoft:
             if self.token_error:
                 return 400, {"error": self.token_error}
             form = urllib.parse.parse_qs(body.decode())
+            if form["grant_type"] == ["refresh_token"]:
+                # An access from before the test, which has ended.
+                return 400, {"error": "invalid_grant"}
             assert form["code"] == ["made-up-code"], form
             return 200, {
                 "token_type": "Bearer",
@@ -159,6 +176,9 @@ class FakeMicrosoft:
                 "refresh_token": REFRESH,
                 "expires_in": 3600,
             }
+        if self.taken_back:
+            code = "InvalidAuthenticationToken"
+            return 401, {"error": {"code": code, "message": "Expired."}}
         all_drives = [
             {"id": number, "name": name, "driveType": "personal"}
             for number, name in self.drives
@@ -170,6 +190,28 @@ class FakeMicrosoft:
         for number, _name in self.drives:
             if number in self.unusable:
                 continue
+            for entry in self.vault:
+                file, name, folder = entry
+                items = f"/v1.0/drives/{number}/items/{folder}"
+                if path == f"/v1.0/drives/{number}/items/{file}/content":
+                    return 200, self.content[file]
+                if path == f"{items}:/{name}:":
+                    return 200, self._item(entry)
+                for above, parent, top in self.vault:
+                    # A path can also begin one folder higher.
+                    items_above = f"/v1.0/drives/{number}/items/{top}"
+                    if folder == above and path == (
+                        f"{items_above}:/{parent}/{name}:"
+                    ):
+                        return 200, self._item(entry)
+                if path == f"{items}/children":
+                    return 200, {
+                        "value": [
+                            self._item(other)
+                            for other in self.vault
+                            if other[2] == folder
+                        ]
+                    }
             if path == f"/v1.0/drives/{number}/root":
                 return 200, {
                     "id": "root",
@@ -180,6 +222,18 @@ class FakeMicrosoft:
                     },
                 }
         return 404, {"error": {"code": "itemNotFound", "message": "none"}}
+
+    def _item(self, entry: tuple[str, str, str]) -> dict:
+        """Describe one entry of the vault."""
+        number, name, folder = entry
+        kind = {"file": {}} if "." in name else {"folder": {"childCount": 1}}
+        return {
+            "id": number,
+            "name": name,
+            "size": len(self.content.get(number, b"")),
+            "parentReference": {"driveId": "drive-1", "id": folder},
+            **kind,
+        }
 
 
 class _Stop(urllib.request.HTTPRedirectHandler):
@@ -224,3 +278,6 @@ def play_browser(
     except urllib.error.HTTPError as exc:
         with exc:
             return address, exc.read().decode()
+    except http.client.RemoteDisconnected:
+        # rclone ends its server at once, sometimes before the page is sent.
+        return address, ""

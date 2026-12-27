@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import select
 import subprocess
 import tempfile
@@ -11,7 +12,12 @@ from typing import Any, Callable
 
 from cloudvault._files import write_all
 from cloudvault.control import Control
-from cloudvault.errors import RemoteError, RemoteNotFoundError, TamperedError
+from cloudvault.errors import (
+    AccessEndedError,
+    RemoteError,
+    RemoteNotFoundError,
+    TamperedError,
+)
 
 _NOT_FOUND_CODES = frozenset({3, 4})
 _STATS_OPTIONS = [
@@ -24,6 +30,14 @@ _STATS_OPTIONS = [
 _MAX_ERROR_BYTES = 64 * 1024
 _MAX_MESSAGE_LENGTH = 500
 _CLEAN_UP_CALL_SECONDS = 20
+# rclone gives this advice in every message about an access that has ended.
+# The message can also have text of the server, so only a possible name counts.
+_RECONNECT_RE = re.compile(
+    r'"rclone config reconnect ([\w.+@](?:[\w.+@ -]{0,98}[\w.+@-])?):"'
+)
+# Google and Microsoft refuse an access that did not run out yet, for example
+# because the user took it back. rclone gives no advice then.
+_REFUSED_RE = re.compile(r"\b(authError|InvalidAuthenticationToken)\b")
 
 
 class Remote:
@@ -61,10 +75,8 @@ class Remote:
                 [str(local), self._address(name)],
             )
             if result.returncode in _NOT_FOUND_CODES:
-                raise RemoteError(
-                    self._failure_message(
-                        "copyto", result.returncode, result.stderr
-                    )
+                raise self._failure(
+                    "copyto", result.returncode, result.stderr
                 )
         actual = self.size(name)
         if actual != expected:
@@ -94,9 +106,7 @@ class Remote:
             on_error_line=report,
         )
         if returncode != 0:
-            raise RemoteError(
-                self._failure_message("copyto", returncode, errors)
-            )
+            raise self._failure("copyto", returncode, errors)
 
     def size(self, name: str) -> int | None:
         """Return the size of ``name``, or ``None`` if it does not exist."""
@@ -221,10 +231,10 @@ class Remote:
         """Raise the error that belongs to the exit code of ``cat``."""
         if returncode == 0:
             return
-        message = self._failure_message("cat", returncode, stderr)
+        failure = self._failure("cat", returncode, stderr)
         if returncode in _NOT_FOUND_CODES:
-            raise RemoteNotFoundError(message)
-        raise RemoteError(message)
+            raise RemoteNotFoundError(str(failure))
+        raise failure
 
     def delete(self, name: str) -> None:
         """Delete ``name``; not finding it is fine."""
@@ -347,18 +357,16 @@ class Remote:
                 command, returncode, b"".join(output), errors
             )
         if result.returncode not in (0, *_NOT_FOUND_CODES):
-            raise RemoteError(
-                self._failure_message(
-                    subcommand, result.returncode, result.stderr
-                )
+            raise self._failure(
+                subcommand, result.returncode, result.stderr
             )
         return result
 
     @staticmethod
-    def _failure_message(
+    def _failure(
         subcommand: str, returncode: int, stderr: bytes
-    ) -> str:
-        """Build an error message from a failed rclone run."""
+    ) -> RemoteError:
+        """Return the error for a failed rclone run."""
         message = f"rclone {subcommand} failed with exit code {returncode}"
         last = last_error = ""
         for line in stderr.decode("utf-8", errors="replace").splitlines():
@@ -367,7 +375,11 @@ class Remote:
             if is_error:
                 last_error = text or last_error
         text = last_error or last
-        return _shorten(f"{message}: {text}") if text else message
+        if ended := _RECONNECT_RE.search(text):
+            return AccessEndedError(ended[1])
+        if _REFUSED_RE.search(text):
+            return AccessEndedError(None)
+        return RemoteError(_shorten(f"{message}: {text}") if text else message)
 
 
 def _log_text(line: str) -> tuple[str, bool]:

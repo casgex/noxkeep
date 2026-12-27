@@ -20,6 +20,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from cloudvault.errors import (
+    AccessEndedError,
     RemoteError,
     RemoteNotFoundError,
     TamperedError,
@@ -676,6 +677,28 @@ class RestoreFaultTestCase(VaultTestCase):
         self.assertFalse((destination / "a.txt").exists())
         self.assertFalse((destination / "b.txt").exists())
         self.assert_work_empty()
+
+    def test_report_tells_if_the_access_ended(self):
+        """Only if nothing could be restored after that."""
+        self.create()
+        vault = self.open_it()
+        for name in ("a", "b", "c"):
+            vault.upload(self.write_file(self.root / name, b"x"))
+        real = vault.remote.download
+        error = AccessEndedError("gdrive")
+        for lost, expected in (({1, 2}, error), ({1}, None), (set(), None)):
+            with self.subTest(lost):
+                left = [0, 1, 2]
+
+                def download(name, *args):
+                    if name.startswith("objects/") and left.pop(0) in lost:
+                        raise error
+                    return real(name, *args)
+
+                with patch.object(vault.remote, "download", download):
+                    report = vault.restore(self.root / f"out{len(lost)}")
+                self.assertEqual(len(report.failed), len(lost))
+                self.assertIs(report.access_ended, expected)
 
     def test_remote_error_for_every_file_stops_after_three_downloads(self):
         vault = self._upload_four()

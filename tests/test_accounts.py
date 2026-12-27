@@ -14,12 +14,21 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import cloudvault.accounts as accounts
-from cloudvault.accounts import GOOGLE, SignIn
+from cloudvault.accounts import GOOGLE, Renewal, SignIn
 from cloudvault.control import Control
-from cloudvault.errors import CancelledError, RemoteError
+from cloudvault.errors import AccessEndedError, CancelledError, RemoteError
+from cloudvault.index import Index, write_index
+from cloudvault.remote import Remote
+from cloudvault.vault import Vault
 
 from tests.fake_google import CLIENT_ID, CLIENT_SECRET, FakeGoogle
-from tests.fake_microsoft import REFRESH, TOKEN, FakeMicrosoft, play_browser
+from tests.fake_microsoft import (
+    REFRESH,
+    TOKEN,
+    VAULT,
+    FakeMicrosoft,
+    play_browser,
+)
 
 OLD = "[onedrive]\ntype = local\n\n[OneDrive2]\ntype = local\n"
 
@@ -237,8 +246,8 @@ class SignInTests(SignInCase):
         with patch.object(accounts._Rclone, "call", call):
             play_browser(self.start())
             self.finish()
-        self.assertEqual(answers, [False])
         self.assertEqual((self.result, self.error), ("onedrive", None))
+        self.assertEqual(answers, [False])
 
     def test_refused_in_the_browser(self):
         self.write_settings(OLD)
@@ -694,3 +703,315 @@ class GoogleTests(SignInCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+ENDED = (
+    '{"access_token":"old","token_type":"Bearer","refresh_token":"old",'
+    '"expiry":"2026-01-01T00:00:00Z"}'
+)
+KEY = bytes(range(32))
+OTHER = "[other]\ntype = drive\nscope = drive\ntoken = keep\n\n"
+
+
+def renewal(target):
+    """Return an attempt for the vault with the key ``KEY``."""
+    vault = Vault(Path("unused"), Remote(target), KEY, "0" * 32)
+    return Renewal(target, vault.owns_index)
+
+
+class LeftSocketTests(SignInCase):
+    """rclone can end without removing its socket."""
+
+    def test_next_rclone_starts(self):
+        for _ in range(2):
+            with accounts._Rclone(self.runtime, None, self.control) as rclone:
+                rclone.call("rc/noop", {})
+                rclone._proc.kill()
+        self.assertEqual(list(self.runtime.iterdir()), [])
+
+
+class RenewalTests(SignInCase):
+    """Signing in again to the OneDrive account of a vault."""
+
+    account = (
+        "[mine]\ntype = onedrive\ndrive_id = drive-1\n"
+        "drive_type = personal\naccess_scopes = Files.ReadWrite "
+        "offline_access\nchunk_size = 20Mi\ntoken = {}\n"
+    )
+
+    def setUp(self):
+        super().setUp()
+        self.microsoft.vault = VAULT
+        self.microsoft.content = {"f3": self.index(KEY)}
+        self.before = OTHER + self.account.format(ENDED)
+        self.write_settings(self.before)
+
+    def attempt(self, target="mine:cloudvault"):
+        """Return a new attempt."""
+        return renewal(target)
+
+    def index(self, key):
+        """Return an encrypted index."""
+        with tempfile.TemporaryDirectory(dir=self.root) as temp:
+            file = Path(temp, "index")
+            write_index(Index("0" * 32, 1, {}), file, key, Path(temp))
+            return file.read_bytes()
+
+    def assert_unchanged(self):
+        self.assertEqual(self.settings.read_text(), self.before)
+
+    def test_renew(self):
+        """The vault is readable afterwards, and only the token is new."""
+        remote = Remote("mine:cloudvault")
+        with self.assertRaises(AccessEndedError) as caught:
+            remote.names("index")
+        self.assertEqual(caught.exception.account, "mine")
+        self.assertIn("reconnect mine:", str(caught.exception))
+        play_browser(self.start())
+        self.finish()
+        self.assertIsNone(self.error)
+        self.assertEqual(self.result, "mine")
+        self.assertIn(TOKEN, self.value("mine", "token"))
+        self.assertIn(REFRESH, self.value("mine", "token"))
+        self.assertEqual(remote.names("index"), ["000000000001.cvlt"])
+
+        def rest(text):
+            return sorted(
+                line
+                for line in text.splitlines()
+                if line and not line.startswith("token = {")
+            )
+
+        self.assertEqual(rest(self.settings.read_text()), rest(self.before))
+        self.assertEqual(self.settings.stat().st_mode & 0o777, 0o600)
+
+    def test_access_taken_back(self):
+        """The cloud refuses an access that did not run out yet."""
+        self.microsoft.taken_back = True
+        self.write_settings(
+            self.before.replace("2026-01-01", "2999-01-01")
+        )
+        remote = Remote("mine:cloudvault")
+        local = self.root / "file"
+        local.write_bytes(b"x")
+        name = "index/000000000001.cvlt"
+        for control in (None, Control()):
+            remote.control = control
+            for call in (
+                lambda: remote.names("index"),
+                lambda: remote.size(name),
+                lambda: remote.download(name, self.root / "new", 100),
+                lambda: remote.upload(local, name),
+            ):
+                with self.assertRaises(AccessEndedError) as caught:
+                    call()
+                self.assertIsNone(caught.exception.account)
+
+    def test_can_renew(self):
+        self.write_settings(
+            self.before + "[box]\ntype = dropbox\n[odd]\nx = y\n"
+        )
+        for target, expected in (
+            ("mine:cloudvault", True),
+            ("mine:", True),
+            ("box:cloudvault", False),
+            ("odd:cloudvault", False),
+            ("missing:cloudvault", False),
+            ("mine,scope=drive:cloudvault", False),
+            ("/a/folder", False),
+        ):
+            with self.subTest(target):
+                self.assertIs(accounts.can_renew(target), expected)
+        self.write_settings("RCLONE_ENCRYPT_V0:\nabc\n")
+        self.assertIs(accounts.can_renew("mine:cloudvault"), False)
+
+    def test_place_directly_in_the_account(self):
+        self.microsoft.vault = [
+            ("f2", "index", "root"), ("f3", "000000000001.cvlt", "f2")
+        ]
+        self.sign_in = self.attempt("mine:")
+        play_browser(self.start())
+        self.finish()
+        self.assertEqual(self.result, "mine")
+
+    def test_account_without_the_vault(self):
+        """Somebody signed in with another account."""
+        for vault in ([], VAULT[:1], VAULT[:2]):
+            with self.subTest(vault):
+                self.microsoft.vault = vault
+                self.sign_in, self.control = self.attempt(), Control()
+                self.thread = threading.Thread(target=self._run)
+                play_browser(self.start())
+                self.finish()
+                self.assertIsInstance(self.error, RemoteError)
+                self.assertIn("not in this account", str(self.error))
+                self.assert_unchanged()
+
+    def test_account_with_another_vault(self):
+        """The window suggests the same name to everybody."""
+        self.microsoft.content = {"f3": self.index(b"x" * 32)}
+        play_browser(self.start())
+        self.finish()
+        self.assertIn("not in this account", str(self.error))
+        self.assert_unchanged()
+
+    def test_huge_index_is_not_downloaded(self):
+        real = accounts._Rclone.call
+        orders = []
+
+        def call(rclone, path, params, *args):
+            orders.append(path)
+            answer = real(rclone, path, params, *args)
+            for entry in answer.get("list", []):
+                entry["Size"] = 2 * 1024**3
+            return answer
+
+        with patch.object(accounts._Rclone, "call", call):
+            play_browser(self.start())
+            self.finish()
+        self.assertIn("not in this account", str(self.error))
+        self.assertIn("operations/list", orders)
+        self.assertNotIn("operations/copyfile", orders)
+        self.assert_unchanged()
+
+    def test_newest_index_is_damaged(self):
+        names = [f"{number:012d}.cvlt" for number in range(1, 6)]
+        names += ["note1.txt", "note2.txt", "note3.txt"]
+        files = [(f"x{i}", name, "f2") for i, name in enumerate(names)]
+        self.microsoft.vault = [*VAULT[:2], *files]
+        self.microsoft.content = {file[0]: b"damaged" for file in files}
+        # Only the second newest one is good.
+        self.microsoft.content["x3"] = self.index(KEY)
+        play_browser(self.start())
+        self.finish()
+        self.assertEqual((self.result, self.error), ("mine", None))
+
+    def test_cancel(self):
+        self.start()
+        self.assertTrue(self.control.cancel())
+        self.finish()
+        self.assertIsInstance(self.error, CancelledError)
+        self.assert_unchanged()
+
+    def test_refused_in_the_browser(self):
+        play_browser(self.start(), refuse=True)
+        self.finish()
+        self.assertIn("refused in the browser", str(self.error))
+        self.assert_unchanged()
+
+    def test_too_late_to_cancel(self):
+        answers = []
+        real = accounts._Rclone.call
+
+        def call(rclone, path, params, *args):
+            if path == "config/update" and params["name"] == "mine":
+                answers.append(self.control.cancel())
+            return real(rclone, path, params, *args)
+
+        with patch.object(accounts._Rclone, "call", call):
+            play_browser(self.start())
+            self.finish()
+        self.assertEqual((self.result, self.error), ("mine", None))
+        self.assertEqual(answers, [False])
+
+    def test_other_kinds_of_accounts(self):
+        self.before = "[mine]\ntype = webdav\n"
+        self.write_settings(self.before)
+        for target in ("mine:x", "missing:x"):
+            with self.subTest(target):
+                self.sign_in, self.control = self.attempt(target), Control()
+                self.thread = threading.Thread(target=self._run)
+                self.thread.start()
+                self.finish()
+                self.assertIsInstance(self.error, RemoteError)
+                self.assertIn("only be renewed in a terminal", str(self.error))
+                self.assertEqual(self.sign_in.url, "")
+                self.assert_unchanged()
+
+    def test_access_that_is_not_saved(self):
+        """rclone does not tell, so it must be looked up."""
+        real = accounts._Rclone.call
+
+        def call(rclone, path, params, *args):
+            if path == "config/update" and params["name"] == "mine":
+                return {}
+            return real(rclone, path, params, *args)
+
+        with patch.object(accounts._Rclone, "call", call):
+            play_browser(self.start())
+            self.finish()
+        self.assertIsInstance(self.error, RemoteError)
+        self.assertIn("could not save the new access", str(self.error))
+        self.assert_unchanged()
+
+    def test_no_secret_in_a_message(self):
+        self.microsoft.token_error = "server_error"
+        play_browser(self.start())
+        self.finish()
+        self.assertIsInstance(self.error, RemoteError)
+        self.assertNotIn("old", str(self.error))
+        self.assert_unchanged()
+
+
+class OldAccountRenewalTests(SignInCase):
+    """An account that was made with ``rclone config``."""
+
+    def attempt(self):
+        """Return a new attempt."""
+        return renewal("mine:cloudvault")
+
+    index = RenewalTests.index
+
+    def test_renew(self):
+        """No question about the drive, and no other setting is added."""
+        self.microsoft.vault = VAULT
+        self.microsoft.content = {"f3": self.index(KEY)}
+        self.microsoft.drives = [("other", "Bundles"), ("drive-1", "OneDrive")]
+        self.write_settings(
+            "[mine]\ntype = onedrive\ndrive_id = drive-1\n"
+            f"drive_type = personal\ntoken = {ENDED}\n"
+        )
+        play_browser(self.start())
+        self.finish()
+        self.assertEqual((self.result, self.error), ("mine", None))
+        self.assertIn(TOKEN, self.value("mine", "token"))
+        self.assertEqual(
+            {
+                line.split(" = ")[0]
+                for line in self.settings.read_text().splitlines()
+                if " = " in line
+            },
+            {"type", "drive_id", "drive_type", "token"},
+        )
+
+
+class GoogleRenewalTests(RenewalTests):
+    """The same for Google Drive, with the ID of the account."""
+
+    fake = FakeGoogle
+    account = (
+        f"[mine]\ntype = drive\nclient_id = {CLIENT_ID}\n"
+        f"client_secret = {CLIENT_SECRET}\nscope = drive.file\n"
+        "team_drive = \ntoken = {}\n"
+    )
+
+    def test_account_without_an_id(self):
+        """``rclone config`` does not demand one."""
+        self.microsoft.any_client = True
+        self.before = OTHER + (
+            f"[mine]\ntype = drive\nscope = drive\ntoken = {ENDED}\n"
+        )
+        self.write_settings(self.before)
+        play_browser(self.start())
+        self.finish()
+        self.assertEqual((self.result, self.error), ("mine", None))
+        self.assertIn(TOKEN, self.value("mine", "token"))
+        self.assertNotIn("client_id", self.settings.read_text())
+
+    def test_drive_api_is_off(self):
+        self.microsoft.refusal = "accessNotConfigured"
+        play_browser(self.start())
+        self.finish()
+        self.assertIn("is not switched on", str(self.error))
+        self.assert_unchanged()
+

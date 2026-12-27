@@ -58,6 +58,14 @@ already, just sign in.
 choose it there.
 2. Press "Enable". If Google shows "Next" first, press that before.
 3. Come back to this window and sign in."""
+RENEW = """The sign-in to your cloud account {account} has ended. \
+Your files in the cloud are still there.
+
+Sign in again with the same account as before. Your browser opens for \
+this; CloudVault never sees your password.
+
+Only the access is renewed. Nothing else in the settings of rclone \
+changes."""
 
 
 def _address(url: str, name: str) -> QLineEdit:
@@ -79,6 +87,7 @@ class ConnectPage(QWidget):
     drive_chosen = Signal(str)
     google_wanted = Signal(str, str)
     page_wanted = Signal(str)
+    renew_wanted = Signal()
 
     def __init__(self, existing: bool = False, parent=None) -> None:
         """Create the screen; ``existing`` if there is a vault already."""
@@ -86,9 +95,10 @@ class ConnectPage(QWidget):
         self._existing = existing
         self._url = ""
         self._blocked = False
-        self._is_google_sign_in = False
+        self._origin = 0
         layout = narrow_column(self)
-        layout.addWidget(title_label("Connect a cloud account"))
+        self.title = title_label("Connect a cloud account")
+        layout.addWidget(self.title)
         self.error_banner = Banner("error", "errorBanner")
         layout.addWidget(self.error_banner)
         self.views = QStackedWidget()
@@ -99,6 +109,7 @@ class ConnectPage(QWidget):
         self._build_drives()
         self._build_id()
         self._build_api()
+        self._build_renewal()
         self.views.setCurrentIndex(0)
 
     def _build_choice(self) -> None:
@@ -114,7 +125,9 @@ class ConnectPage(QWidget):
                 "for the transfer. It keeps the access in "
                 "its settings on this computer. You can "
                 "take the access back at any time in your "
-                "Microsoft or Google account.",
+                "Microsoft or Google account. With Google, "
+                "CloudVault may then not find your vault any "
+                "more.",
             ]
         )
         layout.addWidget(plain_label(intro, "introLabel"))
@@ -284,9 +297,31 @@ class ConnectPage(QWidget):
         self.api_back_button.clicked.connect(self._back_to_id)
         self.views.addWidget(page)
 
+    def _build_renewal(self) -> None:
+        """Build the sixth view, to sign in again."""
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.renew_label = plain_label("", "renewLabel")
+        layout.addWidget(self.renew_label)
+        self.renew_button = button("Sign in again", "renewButton")
+        layout.addWidget(self.renew_button)
+        self.renew_back_button = button("Back", "renewBackButton")
+        layout.addWidget(self.renew_back_button)
+        layout.addStretch(1)
+        self.renew_button.clicked.connect(self._renew)
+        self.renew_back_button.clicked.connect(self.back_wanted.emit)
+        self.views.addWidget(page)
+
+    def show_renewal(self, account: str) -> None:
+        """Show view 5 for the account whose sign-in has ended."""
+        self.title.setText("Sign in again")
+        self.renew_label.setText(RENEW.format(account=escape_text(account)))
+        self.views.setCurrentIndex(5)
+
     def show_choice(self) -> None:
-        """Show view 0, or view 4 after Google, keeping the banner."""
-        self.views.setCurrentIndex(4 if self._is_google_sign_in else 0)
+        """Show the view the sign-in began in, keeping the banner."""
+        self.views.setCurrentIndex(self._origin)
 
     def show_waiting(self) -> None:
         """Show the waiting view and start again."""
@@ -349,10 +384,17 @@ class ConnectPage(QWidget):
                 "Your browser opens now. Sign in there and "
                 "agree. Then come back to this window."
             )
-            if self._is_google_sign_in:
+            if self._origin == 4:
                 text += (
                     "\n\nIf Google shows an error instead, "
                     "press Cancel and check the client ID."
+                )
+            elif self._origin == 5:
+                text += (
+                    "\n\nIf an error appears there instead, "
+                    "press Cancel. If Google says that the "
+                    "client was deleted, restore it first "
+                    "in the Google Cloud console."
                 )
         else:
             text = "The browser could not be opened."
@@ -387,14 +429,20 @@ class ConnectPage(QWidget):
         self.cancel_button.setEnabled(False)
         self.views.setCurrentIndex(1)
 
+    def _renew(self) -> None:
+        """Remember view 5, clear the banner, and ask to renew."""
+        self.error_banner.show_text("")
+        self._origin = 5
+        self.renew_wanted.emit()
+
     def _start_onedrive(self) -> None:
         """Remember a OneDrive sign-in and ask to start it."""
-        self._is_google_sign_in = False
+        self._origin = 0
         self.start_wanted.emit()
 
     def _sign_in_google(self) -> None:
         """Remember a Google sign-in and send the stripped fields."""
-        self._is_google_sign_in = True
+        self._origin = 4
         self.google_wanted.emit(
             self.client_id_edit.text().strip(),
             self.client_secret_edit.text().strip(),

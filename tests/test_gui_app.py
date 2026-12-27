@@ -15,7 +15,7 @@ import unittest
 import weakref
 from contextlib import redirect_stderr
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -30,6 +30,7 @@ try:
         QMessageBox,
         QPushButton,
         QTreeView,
+        QWidget,
     )
 except ImportError as exc:
     raise unittest.SkipTest("PySide6 is missing") from exc
@@ -39,7 +40,7 @@ import cloudvault.gui.app as app_module
 import cloudvault.gui.connect as connect_module
 import cloudvault.vault as vault_module
 from cloudvault.control import Control
-from cloudvault.errors import RemoteError
+from cloudvault.errors import AccessEndedError, RemoteError
 from cloudvault.gui.app import MainWindow
 from cloudvault.gui.connect import ConnectPage
 from cloudvault.gui.files import FilesPage
@@ -472,6 +473,7 @@ class Connect(WindowTestCase):
 
         for patcher in (
             patch.object(app_module, "SignIn", PretendSignIn),
+            patch.object(app_module, "Renewal", PretendSignIn),
             patch.object(app_module.QDesktopServices, "openUrl", open_url),
         ):
             patcher.start()
@@ -615,6 +617,16 @@ class Connect(WindowTestCase):
         self.assertNotIn("another folder", page.note_banner.text())
         self.assertIsNone(window.task)
 
+    def test_long_first_sign_in(self):
+        """Without an open vault there is nothing to lock."""
+        window, sign_in = self.connecting()
+        window._lock_timer.stop()
+        window._last_use -= 3600
+        sign_in.end.set()
+        page = self.wait_page(window, SetupPage)
+        self.assertEqual(page.target_box.currentText(), "onedrive2:cloudvault")
+        self.assertFalse(window._lock_next)
+
     def test_connect_for_a_recovery(self):
         window, sign_in = self.connecting(recover=True)
         sign_in.end.set()
@@ -643,6 +655,252 @@ class Connect(WindowTestCase):
         self.assertEqual(self.view(window), 1)
         sign_in.end.set()
         self.wait_page(window, SetupPage)
+
+    def ended(self, account="gdrive"):
+        """Return a window with an open vault whose access has ended."""
+        window = self.unlocked()
+        remote = window.vault.remote
+        patcher = patch.object(remote, "target", "gdrive:cloudvault")
+        self.real_names = remote.names
+        remote.names = Mock(side_effect=AccessEndedError(account))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.can_renew = Mock(return_value=True)
+        kind = patch.object(app_module, "can_renew", self.can_renew)
+        kind.start()
+        self.addCleanup(kind.stop)
+        self.restore_access = lambda: (
+            patcher.stop(), setattr(remote, "names", self.real_names)
+        )
+        return window
+
+    def renew(self, window):
+        """Press the button and let the sign-in succeed."""
+        self.press(window, "renewButton")
+        self.assertEqual(self.view(window), 1)
+        sign_in = PretendSignIn.latest
+        self.assertEqual(
+            sign_in.args, ("gdrive:cloudvault", window.vault.owns_index)
+        )
+        self.restore_access()
+        sign_in.end.set()
+
+    def test_sign_in_again_for_the_list(self):
+        window = self.ended()
+        self.press(window, "refreshButton")
+        self.wait_page(window, ConnectPage)
+        self.assertEqual(self.view(window), 5)
+        self.assertIn("gdrive has ended", self.text(window, "renewLabel"))
+        self.renew(window)
+        page = self.wait_page(window, FilesPage)
+        self.wait(lambda: window.task is None)
+        self.assertIsNotNone(window.entries)
+        self.assertTrue(
+            page.findChild(QWidget, "errorBanner").isHidden()
+        )
+
+    def test_sign_in_again_later(self):
+        window = self.ended()
+        self.press(window, "refreshButton")
+        self.wait_page(window, ConnectPage)
+        self.press(window, "renewBackButton")
+        page = self.wait_page(window, FilesPage)
+        self.assertIn(
+            "gdrive has ended", page.findChild(QWidget, "errorBanner").text()
+        )
+
+    def test_sign_in_again_during_an_upload(self):
+        """The chosen files are still there afterwards."""
+        window = self.ended()
+        source = self.write_file(self.root / "new.txt", b"new")
+        window.show_upload([source])
+        form = window.page
+        self.press(window, "startButton")
+        self.wait_page(window, ConnectPage)
+        self.renew(window)
+        self.assertIs(self.wait_page(window, UploadPage), form)
+        self.assertEqual(form.sources(), [source])
+        # What a lock would tell now must still be true.
+        self.assertEqual(window._outcome, "Upload failed")
+        self.press(window, "startButton")
+        page = self.wait_page(window, ResultPage)
+        self.assertIn(
+            "Upload finished", self.text(window, "titleLabel"), page
+        )
+
+    def test_upload_without_signing_in_again(self):
+        window = self.ended()
+        window.show_upload([self.write_file(self.root / "new.txt", b"new")])
+        self.press(window, "startButton")
+        self.wait_page(window, ConnectPage)
+        self.press(window, "renewBackButton")
+        self.wait_page(window, ResultPage)
+        self.assertIn("Upload failed", self.text(window, "titleLabel"))
+
+    def test_failed_renewal(self):
+        window = self.ended()
+        self.press(window, "refreshButton")
+        self.wait_page(window, ConnectPage)
+        self.press(window, "renewButton")
+        sign_in = PretendSignIn.latest
+        sign_in.error = RemoteError("your vault is not in this account")
+        sign_in.end.set()
+        self.wait(lambda: window.task is None)
+        self.assertEqual(self.view(window), 5)
+        self.assertIn("not in this", window.page.error_banner.text())
+
+    def test_no_renewal_for_another_account(self):
+        """The place is a filter over the account that has ended."""
+        window = self.ended("below")
+        self.press(window, "refreshButton")
+        page = self.wait_page(window, FilesPage)
+        self.wait(lambda: window.task is None)
+        self.assertIs(window.page, page)
+        self.assertIn(
+            "reconnect below:", page.findChild(QWidget, "errorBanner").text()
+        )
+
+    def test_lock_during_the_renewal(self):
+        """A sign-in is no use of the window, also while it is saved."""
+        for saving in (False, True):
+            with self.subTest(saving=saving):
+                window = self.ended()
+                window.show_upload(
+                    [self.write_file(self.root / "new.txt", b"new")]
+                )
+                self.press(window, "startButton")
+                self.wait_page(window, ConnectPage)
+                self.press(window, "renewButton")
+                sign_in = PretendSignIn.latest
+                window._look_at_use()
+                self.assertFalse(window._lock_next)
+                if saving:
+                    sign_in.saving = True
+                    self.assertTrue(sign_in.saved.wait(5))
+                # The computer slept.
+                window._last_use -= 9 * 3600
+                self.assertTrue(window._lock_if_unused())
+                if saving:
+                    sign_in.end.set()
+                self.wait_page(window, UnlockPage)
+                self.assertIsNone(window.vault)
+                self.assertIsNone(window._sign_in)
+                self.assertFalse(window._lock_next)
+                self.assertIn("Upload failed", window._missed)
+                self.restore_access()
+                self.type_in(window, "passphraseEdit", self.passphrase)
+                self.press(window, "unlockButton")
+                self.wait_page(window, FilesPage)
+                self.wait(lambda: window.task is None)
+
+    def test_no_renewal_for_other_kinds_of_accounts(self):
+        window = self.ended()
+        self.can_renew.return_value = False
+        self.press(window, "refreshButton")
+        self.wait(lambda: window.task is None)
+        self.assertIsInstance(window.page, FilesPage)
+        self.assertIn(
+            "reconnect gdrive:",
+            window.page.findChild(QWidget, "errorBanner").text(),
+        )
+        self.can_renew.assert_called_once_with("gdrive:cloudvault")
+
+    def test_renewal_if_rclone_names_no_account(self):
+        window = self.ended(None)
+        self.press(window, "refreshButton")
+        self.wait_page(window, ConnectPage)
+        self.assertIn("gdrive has ended", self.text(window, "renewLabel"))
+
+    def restore_until_the_access_ends(self):
+        """Lose the access after one of two files; return the form."""
+        window = self.unlocked()
+        files = [
+            self.write_file(self.root / name, b"text") for name in ("a", "b")
+        ]
+        self.start_upload(window, *files)
+        self.wait_page(window, ResultPage)
+        self.press(window, "doneButton")
+        self.wait_page(window, FilesPage)
+        self.wait(lambda: window.task is None)
+        remote = window.vault.remote
+        env = {
+            "RCLONE_CONFIG_GDRIVE_TYPE": "alias",
+            "RCLONE_CONFIG_GDRIVE_REMOTE": remote.target,
+        }
+        real = remote.download
+        restored = []
+
+        def download(name, *args):
+            if name.startswith("objects/"):
+                if restored:
+                    raise AccessEndedError("gdrive")
+                restored.append(name)
+            return real(name, *args)
+
+        for patcher in (
+            patch.dict(os.environ, env),
+            patch.object(remote, "target", "gdrive:"),
+            patch.object(remote, "download", download),
+            patch.object(app_module, "can_renew", Mock(return_value=True)),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        window.show_restore(None)
+        form = window.page
+        form.set_destination(self.root / "out")
+        self.press(window, "startButton")
+        self.wait_page(window, ConnectPage)
+        self.assertEqual(self.view(window), 5)
+        self.assertIn("1 restored, 1 failed", window._outcome)
+        remote.download = real
+        return window, form
+
+    def test_sign_in_again_during_a_restore(self):
+        window, form = self.restore_until_the_access_ends()
+        self.press(window, "renewButton")
+        PretendSignIn.latest.end.set()
+        self.assertIs(self.wait_page(window, RestorePage), form)
+        self.assertIn("before all files", form.errorBanner.text())
+        self.press(window, "startButton")
+        self.wait_page(window, ResultPage)
+        self.assertIn(
+            "1 restored, 1 failed", self.text(window, "summaryLabel")
+        )
+        self.assertEqual((self.root / "out/a").read_bytes(), b"text")
+        self.assertEqual((self.root / "out/b").read_bytes(), b"text")
+
+    def test_restore_without_signing_in_again(self):
+        window, _form = self.restore_until_the_access_ends()
+        self.press(window, "renewBackButton")
+        self.wait_page(window, ResultPage)
+        self.assertIn(
+            "1 restored, 1 failed", self.text(window, "summaryLabel")
+        )
+
+    def test_sign_in_ends_before_the_timer_looks(self):
+        """The computer slept, and the connection was lost."""
+        window = self.ended()
+        self.press(window, "refreshButton")
+        self.wait_page(window, ConnectPage)
+        self.press(window, "renewButton")
+        window._lock_timer.stop()
+        window._last_use -= 9 * 3600
+        sign_in = PretendSignIn.latest
+        sign_in.error = RemoteError("no connection")
+        sign_in.end.set()
+        self.wait_page(window, UnlockPage)
+        self.assertIsNone(window.vault)
+
+    def test_open_vault_locks_on_this_page(self):
+        window = self.ended()
+        window.show_upload([self.write_file(self.root / "new.txt", b"new")])
+        self.press(window, "startButton")
+        self.wait_page(window, ConnectPage)
+        window._lock_after = 0.2
+        window._lock_timer.setInterval(50)
+        self.wait_page(window, UnlockPage)
+        self.assertIsNone(window.vault)
+        self.assertIn("Upload failed", window._missed)
 
     def test_cancel_and_try_again(self):
         window, first = self.connecting()

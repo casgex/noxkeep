@@ -1282,10 +1282,10 @@ exit 1
         ):
             with self.subTest(output=output):
                 self.assertEqual(
-                    Remote._failure_message("copyto", 1, output),
+                    str(Remote._failure("copyto", 1, output)),
                     prefix + expected,
                 )
-        text = Remote._failure_message("copyto", 1, b"x" * 5_000_000)
+        text = str(Remote._failure("copyto", 1, b"x" * 5_000_000))
         self.assertEqual(len(text), 500)
 
 

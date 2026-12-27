@@ -25,8 +25,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
+from cloudvault.container import max_encrypted_size
 from cloudvault.control import Control
-from cloudvault.errors import RemoteError
+from cloudvault.errors import RemoteError, renewal_command
 
 SIGN_IN_SECONDS = 15 * 60
 _CALL_SECONDS = 120
@@ -35,6 +36,11 @@ _OLDEST = (1, 75)
 # The files of the user. Without this, rclone also asks for files that
 # others share with the user and for SharePoint sites.
 _SCOPES = "Files.ReadWrite offline_access"
+# What the clouds answer if the vault belongs to somebody else.
+_OTHER_ACCOUNT_RE = re.compile(
+    "directory not found|itemNotFound|accessDenied|notFound"
+)
+_INDEX_RE = re.compile(r"[0-9]{12}\.cvlt")
 # rclone always uses this port.
 _PORT = 53682
 _ADDRESS = f"http://127.0.0.1:{_PORT}/auth?state="
@@ -78,7 +84,11 @@ GOOGLE = _Cloud(
     "drive",
     "gdrive",
     {"scope": "drive.file"},
-    {"config_change_team_drive": "false"},
+    {
+        # Asked only when an account without an ID of its own is renewed.
+        "config_shared_client_id": "true",
+        "config_change_team_drive": "false",
+    },
     ("client_id", "client_secret", "scope", "token"),
 )
 
@@ -148,6 +158,9 @@ class _Rclone:
         except subprocess.TimeoutExpired:
             self._proc.kill()
             self._proc.wait()
+        # rclone does not always do this, and the next one needs the name.
+        with contextlib.suppress(OSError):
+            self._socket.unlink()
 
     def _connect(self) -> socket.socket:
         """Return a new connection."""
@@ -322,6 +335,16 @@ def _output(control: Control, *args: str) -> str | None:
     return out.decode("utf-8", errors="replace")
 
 
+def can_renew(target: str) -> bool:
+    """Return whether ``Renewal`` works for the account of ``target``."""
+    try:
+        text = _output(Control(), "config", "dump")
+        found = json.loads(text or "")[target.partition(":")[0]]
+        return found["type"] in (ONEDRIVE.kind, GOOGLE.kind)
+    except (RemoteError, ValueError, KeyError, TypeError):
+        return False
+
+
 def _check_version(control: Control) -> None:
     """Raise if this rclone is known to be too old."""
     text = _output(control, "version") or ""
@@ -409,11 +432,14 @@ def _check_id(client_id: str, client_secret: str) -> None:
 
 
 class SignIn:
-    """One attempt to connect an account.
+    """One attempt to connect a new account.
 
     ``run`` does the work in a second thread. The window looks at
     ``url`` and ``drives`` and answers with ``choose``.
     """
+
+    # Whether an account that exists already only gets a new access.
+    _only_access = False
 
     def __init__(
         self,
@@ -455,6 +481,7 @@ class SignIn:
                 prefix="cloudvault-", dir=_private_place()
             ) as temp:
                 folder = Path(temp)
+                self._prepare(folder, control)
                 own_settings = folder / "rclone.conf"
                 with (
                     _second_address_taken(),
@@ -469,6 +496,9 @@ class SignIn:
             self.url = ""
             self.drives = []
             control.end()
+
+    def _prepare(self, folder: Path, control: Control) -> None:
+        """Do what is needed before the sign-in."""
 
     def _sign_in(self, rclone: _Rclone) -> dict[str, str]:
         """Sign in and return the settings of the new account."""
@@ -515,14 +545,21 @@ class SignIn:
             }
             reply = rclone.call("config/update", order, seconds, meanwhile)
             self.url = ""
+            if question == "config_is_local" and self._only_access:
+                break
         found = rclone.call("config/get", {"name": "new"})
-        account = {key: found.get(key) for key in self._cloud.kept}
+        kept = ("token",) if self._only_access else self._cloud.kept
+        account = {key: found.get(key) for key in kept}
         if not all(isinstance(v, str) and v for v in account.values()):
             raise RemoteError("the account could not be connected")
+        self._check(rclone)
+        return account
+
+    def _check(self, rclone: _Rclone) -> None:
+        """Raise if the new account cannot be used."""
         if self._cloud is GOOGLE:
             # A sign-in also works while the Drive API is switched off.
             rclone.call("operations/list", {"fs": "new:", "remote": ""})
-        return account
 
     def _find_url(self, rclone: _Rclone) -> None:
         """Ask rclone for the address that the browser must open."""
@@ -567,3 +604,107 @@ class SignIn:
         if name not in _names(control):
             raise RemoteError("rclone could not save the account")
         return name
+
+
+class Renewal(SignIn):
+    """One attempt to sign in again to the account that holds a vault.
+
+    Only the access of the account is replaced in the settings of rclone,
+    and only after the vault was found with the new one.
+    """
+
+    _only_access = True
+
+    def __init__(self, target: str, is_ours: Callable[[Path], bool]) -> None:
+        """Prepare the attempt for the place of a vault.
+
+        ``is_ours`` tells if a file is an index of this vault.
+        """
+        super().__init__()
+        self._is_ours = is_ours
+        self._account, _colon, self._path = target.partition(":")
+
+    def _prepare(self, folder: Path, control: Control) -> None:
+        """Read the settings of the account."""
+        self._folder = folder
+        with _Rclone(folder, None, control) as real:
+            found = real.call("config/get", {"name": self._account})
+        for cloud in (ONEDRIVE, GOOGLE):
+            if found.get("type") == cloud.kind:
+                self._cloud = cloud
+                break
+        else:
+            raise RemoteError(
+                "this kind of account can only be renewed in a terminal, "
+                f'with "{renewal_command(self._account)}"'
+            )
+        self._parameters = {
+            key: value
+            for key, value in found.items()
+            if key not in ("type", "token") and value
+        }
+
+    def _check(self, rclone: _Rclone) -> None:
+        """Raise if the vault is not in this account."""
+        place = f"new:{self._path}"
+        try:
+            answer = rclone.call(
+                "operations/list", {"fs": place, "remote": "index"}
+            )
+        except _RefusedError as exc:
+            if not _OTHER_ACCOUNT_RE.search(str(exc)):
+                raise
+            answer = {}
+        names = sorted(
+            (
+                entry["Name"]
+                for entry in answer.get("list") or []
+                if _INDEX_RE.fullmatch(entry["Name"])
+                and entry["Size"] <= max_encrypted_size(1024**3)
+            ),
+            reverse=True,
+        )
+        # Another account can have a vault with the same name. The newest
+        # index may be damaged, so a few are tried.
+        for name in names[:3]:
+            rclone.call(
+                "operations/copyfile",
+                {
+                    "srcFs": place,
+                    "srcRemote": f"index/{name}",
+                    "dstFs": str(self._folder),
+                    "dstRemote": name,
+                },
+                SIGN_IN_SECONDS,
+            )
+            file = self._folder / name
+            if self._is_ours(file):
+                return
+            file.unlink()
+        raise RemoteError(
+            "your vault is not in this account; sign in with the "
+            "account that you used before. Nothing was changed."
+        )
+
+    def _save(
+        self, rclone: _Rclone, account: dict[str, str], control: Control
+    ) -> str:
+        """Replace the access in the real settings of rclone."""
+        control.commit()
+        rclone.call(
+            "config/update",
+            {
+                "name": self._account,
+                "parameters": account,
+                "opt": {"nonInteractive": True},
+            },
+        )
+        # rclone does not tell if it could not write the file.
+        try:
+            saved = json.loads(_output(control, "config", "dump") or "")
+            token = saved[self._account]["token"]
+        except (ValueError, KeyError, TypeError):
+            token = ""
+        if token != account["token"]:
+            raise RemoteError("rclone could not save the new access")
+        return self._account
