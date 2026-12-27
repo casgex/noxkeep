@@ -3,15 +3,24 @@
 import argparse
 import contextlib
 import getpass
+import io
 import os
 import signal
 import sys
+import termios
 import threading
 from pathlib import Path
 
 from cloudvault._text import escape_text as _escape_text
 from cloudvault._text import format_time as _format_time
 from cloudvault.errors import VaultError
+from cloudvault.keys import (
+    WORD_COUNT,
+    count_words,
+    from_recovery_code,
+    read_words,
+    recovery_lines,
+)
 from cloudvault.vault import create_vault, open_vault, recover_vault
 
 
@@ -169,12 +178,10 @@ def _print_report(
 def _run_init(args: argparse.Namespace) -> int:
     """Run the ``init`` command."""
     folder = _vault_folder(args)
-    if args.recover:
-        recovery_code = getpass.getpass("Recovery code: ")
-    else:
-        recovery_code = None
-    first = getpass.getpass("New passphrase: ")
-    second = getpass.getpass("Repeat passphrase: ")
+    with _hidden_input() as ask:
+        recovery_code = _ask_recovery_code(ask) if args.recover else None
+        first = ask("New passphrase: ")
+        second = ask("Repeat passphrase: ")
     if first != second:
         return _report_error("passphrases do not match")
     if args.recover:
@@ -188,7 +195,8 @@ def _run_init(args: argparse.Namespace) -> int:
     code = create_vault(folder, args.remote, first)
     try:
         _write_line(sys.stdout, "vault created")
-        _write_line(sys.stdout, _escape_text(code))
+        for line in recovery_lines(code):
+            _write_line(sys.stdout, line)
     except _SignalStop as exc:
         _report_recovery_code_not_shown()
         return 128 + exc.signum
@@ -201,10 +209,91 @@ def _run_init(args: argparse.Namespace) -> int:
         return 1
     _write_line(
         sys.stdout,
-        "Write this code on paper and keep it secret. It opens "
-        "everything, and it is not shown again.",
+        "This is your recovery code. Write the 25 words on paper, in this "
+        "order, and keep them secret. They open everything, and they are "
+        "not shown again.",
     )
     return 0
+
+
+def _open_terminal() -> io.TextIOWrapper | None:
+    """Open the terminal this program runs in, if there is one."""
+    try:
+        fd = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY | os.O_CLOEXEC)
+    except OSError:
+        return None
+    return io.TextIOWrapper(io.FileIO(fd, "w+"))
+
+
+@contextlib.contextmanager
+def _hidden_input():
+    """Yield a function that asks for a line and does not show it.
+
+    ``getpass`` is not made for several lines: it throws away those that
+    were pasted ahead, and shows what arrives between two prompts.
+    """
+    terminal = _open_terminal()
+    if terminal is None:
+        yield lambda prompt, more=False: getpass.getpass(prompt)
+        return
+    with terminal:
+        try:
+            before = termios.tcgetattr(terminal)
+        except termios.error as exc:
+            raise OSError("cannot hide what is typed") from exc
+        hidden = list(before)
+        hidden[3] &= ~termios.ECHO
+
+        def hide() -> None:
+            """Hide what is typed."""
+            try:
+                termios.tcsetattr(terminal, termios.TCSANOW, hidden)
+            except termios.error as exc:
+                raise OSError("cannot hide what is typed") from exc
+
+        def go_on(_signum: int, _frame: object) -> None:
+            """Hide it again; a shell undoes it at Ctrl+Z."""
+            with contextlib.suppress(OSError):  # It may be closed.
+                hide()
+
+        def ask(prompt: str, more: bool = False) -> str:
+            """Ask for a line; ``more`` also takes one pasted ahead."""
+            hide()
+            if not more:
+                with contextlib.suppress(termios.error):
+                    termios.tcflush(terminal, termios.TCIFLUSH)
+            terminal.write(prompt)
+            terminal.flush()
+            line = terminal.readline()
+            terminal.write("\n")
+            terminal.flush()
+            if not line:
+                raise EOFError
+            return line.removesuffix("\n")
+
+        in_main = threading.current_thread() is threading.main_thread()
+        if in_main:
+            previous = signal.signal(signal.SIGCONT, go_on)
+        try:
+            yield ask
+        finally:
+            if in_main:
+                signal.signal(signal.SIGCONT, previous)
+            with contextlib.suppress(termios.error):  # It may be closed.
+                termios.tcsetattr(terminal, termios.TCSAFLUSH, before)
+
+
+def _ask_recovery_code(ask) -> str:
+    """Ask for the recovery code; the words can be on several lines."""
+    code = ask("Recovery code: ")
+    if read_words(code):
+        while (count := count_words(code)) < WORD_COUNT:
+            line = ask(f"More words ({count} of {WORD_COUNT}): ", more=True)
+            if not line.strip():
+                break
+            code += f" {line}"
+    from_recovery_code(code)  # Tell a mistake before the next questions.
+    return code
 
 
 def _report_recovery_code_not_shown() -> None:

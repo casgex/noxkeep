@@ -14,9 +14,11 @@ lanes 16, iterations 20).  The default KdfParams values are checked
 as attributes only, never by creating a file with them.
 """
 
+import base64
 import contextlib
 import copy
 import dataclasses
+import hashlib
 import json
 import os
 import re
@@ -30,6 +32,7 @@ from pathlib import Path
 from unittest import mock
 
 import cloudvault.keys as keys_module
+from cloudvault._words import WORDS
 from cloudvault.errors import (
     FormatError,
     KeyFileError,
@@ -40,13 +43,17 @@ from cloudvault.errors import (
     VaultError,
 )
 from cloudvault.keys import (
+    WORD_COUNT,
     KdfParams,
     change_passphrase,
     create_key_file,
     from_recovery_code,
     generate_master_key,
     load_key_file,
+    read_words,
+    recovery_lines,
     to_recovery_code,
+    word_number,
 )
 
 FAST = KdfParams(memory_kib=64, iterations=1, lanes=1)
@@ -716,11 +723,28 @@ class TestUnicodePassphrases(KeysTestCase):
         self.assertEqual(load_key_file(path, composed * 12), key)
 
 
-class TestRecoveryCode(unittest.TestCase):
+def old_recovery_code(key):
+    """Return a code as CloudVault made it before there were words."""
+    check = hashlib.sha256(b"cloudvault recovery v1" + key).digest()[:3]
+    text = base64.b32encode(key + check).decode("ascii")
+    return "-".join(text[i:i + 4] for i in range(0, 56, 4))
+
+
+class TestOldRecoveryCode(unittest.TestCase):
+    """These are on paper already and must work for ever."""
+
     CODE_RE = re.compile(r"\A(?:[A-Z2-7]{4}-){13}[A-Z2-7]{4}\Z")
 
+    def test_code_made_before_there_were_words(self):
+        code = (
+            "AAAQ-EAYE-AUDA-OCAJ-BIFQ-YDIO-B4IB-"
+            "CEQT-CQKR-MFYY-DENB-WHA5-DYP6-XO3U"
+        )
+        self.assertEqual(from_recovery_code(code), bytes(range(32)))
+        self.assertEqual(old_recovery_code(bytes(range(32))), code)
+
     def test_format(self):
-        code = to_recovery_code(KNOWN_KEY)
+        code = old_recovery_code(KNOWN_KEY)
         self.assertIsInstance(code, str)
         self.assertRegex(code, self.CODE_RE)
         self.assertEqual(len(code), 69)  # 56 chars + 13 dashes
@@ -732,26 +756,26 @@ class TestRecoveryCode(unittest.TestCase):
         for key in (bytes(32), b"\xff" * 32, b"\x00" * 31 + b"\x01",
                     KNOWN_KEY, bytes([i % 256 for i in range(32)])):
             with self.subTest(key=key.hex()):
-                self.assertEqual(from_recovery_code(to_recovery_code(key)),
+                self.assertEqual(from_recovery_code(old_recovery_code(key)),
                                  key)
 
     def test_round_trip_generated_keys(self):
         for _ in range(5):
             key = generate_master_key()
-            self.assertEqual(from_recovery_code(to_recovery_code(key)),
+            self.assertEqual(from_recovery_code(old_recovery_code(key)),
                              key)
 
     def test_lower_case_accepted(self):
-        code = to_recovery_code(KNOWN_KEY)
+        code = old_recovery_code(KNOWN_KEY)
         self.assertEqual(from_recovery_code(code.lower()), KNOWN_KEY)
 
     def test_dashes_removed_accepted(self):
-        code = to_recovery_code(KNOWN_KEY)
+        code = old_recovery_code(KNOWN_KEY)
         self.assertEqual(from_recovery_code(code.replace("-", "")),
                          KNOWN_KEY)
 
     def test_separators_may_be_spaces_tabs_line_breaks(self):
-        code = to_recovery_code(KNOWN_KEY)
+        code = old_recovery_code(KNOWN_KEY)
         variants = {
             "spaces for dashes": code.replace("-", " "),
             "tabs for dashes": code.replace("-", "\t"),
@@ -773,7 +797,7 @@ class TestRecoveryCode(unittest.TestCase):
         target = None
         for n in range(256):
             candidate = n.to_bytes(4, "big") + bytes(28)
-            code = to_recovery_code(candidate)
+            code = old_recovery_code(candidate)
             if {"O", "I", "B"} <= set(code):
                 target = (candidate, code)
                 break
@@ -791,7 +815,7 @@ class TestRecoveryCode(unittest.TestCase):
             key)
 
     def test_wrong_length_rejected(self):
-        stripped = to_recovery_code(KNOWN_KEY).replace("-", "")
+        stripped = old_recovery_code(KNOWN_KEY).replace("-", "")
         self.assertEqual(len(stripped), 56)
         for bad in ("", "AAAA", stripped[:-1], stripped + "A",
                     stripped[:-2], "A" * 55, "A" * 57):
@@ -800,7 +824,7 @@ class TestRecoveryCode(unittest.TestCase):
                     from_recovery_code(bad)
 
     def test_other_characters_rejected(self):
-        stripped = to_recovery_code(KNOWN_KEY).replace("-", "")
+        stripped = old_recovery_code(KNOWN_KEY).replace("-", "")
         for bad_char in ("9", "!", "=", "+", "*"):
             with self.subTest(char=bad_char):
                 with self.assertRaises(RecoveryCodeError):
@@ -809,7 +833,7 @@ class TestRecoveryCode(unittest.TestCase):
                     from_recovery_code(stripped + bad_char)
 
     def test_wrong_checksum_rejected(self):
-        code = to_recovery_code(KNOWN_KEY)
+        code = old_recovery_code(KNOWN_KEY)
         stripped = code.replace("-", "")
         # Flip the last character: it encodes only the final
         # checksum byte, so the key is unchanged and the checksum
@@ -828,6 +852,114 @@ class TestRecoveryCode(unittest.TestCase):
         swapped = "-".join([groups[1], groups[0]] + groups[2:])
         with self.assertRaises(RecoveryCodeError):
             from_recovery_code(swapped)
+
+
+class TestRecoveryCode(unittest.TestCase):
+    """The recovery code as 25 words."""
+
+    KEY = bytes(range(32))
+    CODE = (
+        "abandon amount liar amount expire adjust cage candy arch gather drum "
+        "bullet absurd math era live bid rhythm alien crouch range attend "
+        "journey true fashion"
+    )
+
+    def test_known_code(self):
+        """Never change this: the words are on paper."""
+        self.assertEqual(to_recovery_code(self.KEY), self.CODE)
+        self.assertEqual(from_recovery_code(self.CODE), self.KEY)
+
+    def test_word_list(self):
+        self.assertEqual(len(WORDS), 2048)
+        self.assertEqual(len({word[:4] for word in WORDS}), 2048)
+        self.assertEqual(
+            hashlib.sha256("\n".join(WORDS).encode()).hexdigest(),
+            "187db04a869dd9bc7be80d21a86497d692c0db6abd3aa8cb6be5d618ff757fae",
+        )
+
+    def test_round_trip(self):
+        keys = [bytes(32), b"\xff" * 32, b"\x00" * 31 + b"\x01", KNOWN_KEY]
+        keys += [generate_master_key() for _ in range(200)]
+        for key in keys:
+            code = to_recovery_code(key)
+            self.assertEqual(len(code.split()), WORD_COUNT)
+            self.assertEqual(from_recovery_code(code), key)
+
+    def test_ways_to_type_it(self):
+        words = self.CODE.split()
+        numbered = [f"{n}. {word}" for n, word in enumerate(words, 1)]
+        for name, text in {
+            "four letters": " ".join(word[:4] for word in words),
+            "capitals": self.CODE.upper(),
+            "lines": "\r\n".join(words),
+            "line separators of Qt": "\u2028".join(words),
+            "commas": ", ".join(words),
+            "dashes": "-".join(words),
+            "numbers": " ".join(numbered),
+            "as it is shown": "\n".join(recovery_lines(self.CODE)),
+            "spaces around": f"  \n{self.CODE}\t ",
+            "invisible": self.CODE.replace("a", "a\u200b"),
+        }.items():
+            with self.subTest(name):
+                self.assertEqual(from_recovery_code(text), self.KEY)
+
+    def test_mistakes(self):
+        words = self.CODE.split()
+        swapped = [words[1], words[0], *words[2:]]
+        other = [*words[:6], "zebra", *words[7:]]
+        unknown = [*words[:6], "secretly", *words[7:]]
+        ending = [*words[:4], "expirt", *words[5:]]
+        for text, message in (
+            (" ".join(swapped), "wrong or in the wrong place"),
+            (" ".join(other), "wrong or in the wrong place"),
+            (" ".join(unknown), "word 7 of the recovery code is not on"),
+            (" ".join(ending), "word 5 of the recovery code is not on"),
+            (" ".join(words[:-1]), "has 25 words, not 24"),
+            (f"{self.CODE} zebra", "has 25 words, not 26"),
+            (" ".join(["secretly"] * 25), "invalid recovery code"),
+        ):
+            with self.subTest(message):
+                with self.assertRaises(RecoveryCodeError) as caught:
+                    from_recovery_code(text)
+                self.assertIn(message, str(caught.exception))
+                for word in (*words, "secretly", "zebra", "expirt"):
+                    if word not in ("era", "math"):
+                        self.assertNotIn(word, str(caught.exception).split())
+
+    def test_every_single_mistake_with_a_word_is_found(self):
+        """Up to one in 500,000, which is not in this example."""
+        words = self.CODE.split()
+        for place in range(WORD_COUNT):
+            for word in WORDS[::16]:
+                if word != words[place]:
+                    text = [*words[:place], word, *words[place + 1:]]
+                    with self.assertRaises(RecoveryCodeError):
+                        from_recovery_code(" ".join(text))
+
+    def test_word_number(self):
+        for text, expected in (
+            ("abandon", 0), ("ABAN", 0), (" aband ", 0), ("zoo", 2047),
+            ("act", 19), ("acti", 20), ("action", 20),
+            ("aba", None), ("abandoned", None), ("abanx", None),
+            ("", None), ("actx", None), ("a b", None),
+        ):
+            with self.subTest(text):
+                self.assertEqual(word_number(text), expected)
+
+    def test_old_codes_do_not_look_like_words(self):
+        for _ in range(200):
+            code = old_recovery_code(generate_master_key())
+            for text in (code, code.replace("-", " "), code.replace("-", "")):
+                self.assertEqual(read_words(text), [])
+
+    def test_recovery_lines(self):
+        lines = recovery_lines(self.CODE)
+        self.assertEqual(
+            lines[0],
+            " 1 abandon    2 amount     3 liar       4 amount     5 expire",
+        )
+        self.assertEqual(len(lines), 5)
+        self.assertLess(max(map(len, lines)), 80)
 
     def test_to_recovery_code_requires_32_bytes(self):
         for bad in (b"", bytes(31), bytes(33), bytes(64)):
@@ -903,7 +1035,7 @@ class TestErrorMessagesContainNoSecrets(KeysTestCase):
         self._assert_clean(str(ctx.exception), bad_code)
 
         good = to_recovery_code(KNOWN_KEY)
-        corrupted = good[:-1] + ("A" if good[-1] != "A" else "B")
+        corrupted = f"{good} zebra"
         with self.assertRaises(RecoveryCodeError) as ctx:
             from_recovery_code(corrupted)
         self._assert_clean(str(ctx.exception), corrupted, good, KNOWN_KEY)

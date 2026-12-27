@@ -56,6 +56,7 @@ from cloudvault.keys import to_recovery_code
 from cloudvault.remote import Remote
 from cloudvault.vault import create_vault, open_vault, recover_vault
 
+from tests.test_keys import old_recovery_code
 from tests.test_vault import FAST_PARAMS, VaultTestCase
 
 APP = QApplication.instance() or QApplication([])
@@ -154,15 +155,14 @@ class WindowTestCase(VaultTestCase):
         self.type_in(window, "repeatEdit", self.passphrase)
 
     def confirm_code(self, window):
-        """Type the two groups back; return the whole code."""
+        """Type the two words back; return the whole code."""
         page = window.page
-        code = self.text(window, "codeLabel").replace("\n", "-")
+        words = self.text(window, "codeLabel").split()[1::2]
         self.press(window, "writtenButton")
-        groups = [g for g in code.split("-") if g]
         for name, number in zip(("firstEdit", "secondEdit"), page.asked):
-            self.type_in(window, name, groups[number])
+            self.type_in(window, name, words[number])
         self.press(window, "confirmButton")
-        return "-".join(groups)
+        return " ".join(words)
 
     def questions(self, window):
         """Return the open questions."""
@@ -240,6 +240,33 @@ class Setup(WindowTestCase):
         self.wait(lambda: window.task is None)
         self.assertEqual(window.entries, [])
         self.assertFalse((self.vault_dir / MARKER).exists())
+
+    def test_recover_with_an_old_code(self):
+        """Vaults made before there were words."""
+        self.create()
+        key = open_vault(self.vault_dir, self.passphrase).master_key
+        self.vault_dir = self.root / "second"
+        window = self.window()
+        self.press(window, "recoverButton")
+        self.fill_setup(window, old_recovery_code(key))
+        self.press(window, "okButton")
+        self.wait_page(window, FilesPage)
+        self.wait(lambda: window.task is None)
+        self.assertEqual(window.vault.master_key, key)
+
+    def test_recover_with_a_wrong_word(self):
+        code = self.create().split()
+        code[6] = "secretly"
+        self.vault_dir = self.root / "second"
+        window = self.window()
+        self.press(window, "recoverButton")
+        page = window.page
+        self.fill_setup(window, " ".join(code))
+        self.press(window, "okButton")
+        self.wait(lambda: window.task is None)
+        self.assertIs(window.page, page)
+        self.assertIn("Word 7 of the", page.error_banner.text())
+        self.assertFalse(self.vault_dir.exists())
 
     def test_wrong_passphrase(self):
         self.create()

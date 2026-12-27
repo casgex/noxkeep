@@ -6,6 +6,7 @@ from pathlib import Path
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QFontDatabase
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QFileDialog,
     QFormLayout,
@@ -16,6 +17,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from cloudvault.keys import (
+    WORD_COUNT,
+    read_words,
+    recovery_lines,
+    word_number,
+)
 from cloudvault.gui.widgets import (
     CHANGED_FOLDER,
     Banner,
@@ -244,12 +251,31 @@ class SetupPage(QWidget):
                 QLineEdit.EchoMode.Password
             )
             form.addRow("Recovery code", self.code_edit)
+            self.code_edit.setPlaceholderText(
+                "25 words, or the code of an older vault"
+            )
+            code_row = QHBoxLayout()
+            self.show_code_box = QCheckBox("Show what I type")
+            self.show_code_box.setObjectName("showCodeBox")
+            code_row.addWidget(self.show_code_box)
+            self.code_hint = plain_label("", "codeHint")
+            self.code_hint.setWordWrap(False)
+            code_row.addWidget(self.code_hint, 1)
+            form.addRow("", code_row)
+            self.show_code_box.toggled.connect(
+                self._code_visibility
+            )
             self.code_edit.textChanged.connect(self._refresh)
+            self.code_edit.textChanged.connect(
+                self._update_code_hint
+            )
             self.code_edit.returnPressed.connect(
                 self.ok_button_click
             )
         else:
             self.code_edit = None
+            self.code_hint = None
+            self.show_code_box = None
         self.passphrase_edit = QLineEdit()
         self.passphrase_edit.setObjectName("passphraseEdit")
         self.passphrase_edit.setEchoMode(
@@ -310,11 +336,50 @@ class SetupPage(QWidget):
         ]
         if self.code_edit is not None:
             self._inputs.append(self.code_edit)
+        if self.show_code_box is not None:
+            self._inputs.append(self.show_code_box)
         self._refresh()
 
     def ok_button_click(self) -> None:
         """Press the main button, as Enter in a field does."""
         self.ok_button.click()
+
+    def _code_visibility(self, checked: bool) -> None:
+        """Show or hide what is typed in the code field."""
+        if self.code_edit is not None:
+            mode = (
+                QLineEdit.EchoMode.Normal
+                if checked
+                else QLineEdit.EchoMode.Password
+            )
+            self.code_edit.setEchoMode(mode)
+            # Shown or not, no keyboard program should learn the words.
+            self.code_edit.setInputMethodHints(
+                self.code_edit.inputMethodHints()
+                | Qt.InputMethodHint.ImhSensitiveData
+                | Qt.InputMethodHint.ImhNoPredictiveText
+            )
+
+    def _update_code_hint(self, text: str) -> None:
+        """Update the hint about the typed recovery code."""
+        if self.code_hint is None:
+            return
+        numbers = read_words(text)
+        if numbers and numbers[-1] is None and text[-1].isalpha():
+            # This word is probably not finished yet.
+            numbers.pop()
+        if not numbers:
+            self.code_hint.setText("")
+            return
+        for place, number in enumerate(numbers, 1):
+            if number is None:
+                self.code_hint.setText(
+                    f"Word {place} is not on the list."
+                )
+                return
+        self.code_hint.setText(
+            f"{len(numbers)} of {WORD_COUNT} words"
+        )
 
     def _refresh(self) -> None:
         """Set which buttons and inputs are enabled."""
@@ -359,8 +424,13 @@ class SetupPage(QWidget):
         """Clear what was typed, but keep the place."""
         self.passphrase_edit.clear()
         self.repeat_edit.clear()
+        if self.show_code_box is not None:
+            self.show_code_box.setChecked(False)
         if self.code_edit is not None:
-            self.code_edit.clear()
+            # After ``clear``, Ctrl+Z would bring the text back.
+            self.code_edit.setText("")
+        if self.code_hint is not None:
+            self.code_hint.setText("")
 
     def use_account(self, name: str) -> None:
         """Fill in a place in the account that was just connected."""
@@ -433,37 +503,39 @@ class SetupPage(QWidget):
 
 
 class CodePage(QWidget):
-    """Show the recovery code once, then check two groups."""
+    """Show the recovery code once, then check two words."""
 
     confirmed = Signal()
 
     def __init__(self, code: str, parent=None) -> None:
         """Create the code screen for ``code``."""
         super().__init__(parent)
-        self._groups = code.split("-")
+        self._words = code.split()
         self.asked: tuple[int, int] = ()
-        layout = narrow_column(self)
+        layout = narrow_column(self, 640)
         layout.addWidget(title_label("Write down your recovery code"))
         self.code_label = plain_label("", "codeLabel")
         font = QFontDatabase.systemFont(
             QFontDatabase.SystemFont.FixedFont
         )
-        font.setPointSizeF(font.pointSizeF() * 1.4)
+        font.setPointSizeF(font.pointSizeF() * 1.3)
         self.code_label.setFont(font)
+        self.code_label.setWordWrap(False)
         self.code_label.setTextInteractionFlags(
             Qt.TextInteractionFlag.NoTextInteraction
         )
         self._show_code()
         layout.addWidget(self.code_label)
         self.info_label = plain_label(
-            "Write it on paper and keep it in a safe place. "
-            "It opens everything, even without the passphrase. "
-            "If you lose both, your files are lost.",
+            "Write the 25 words on paper, in this order, and "
+            "keep the paper in a safe place. They open everything, "
+            "even without the passphrase. If you lose both, "
+            "your files are lost.",
             "infoLabel",
         )
         layout.addWidget(self.info_label)
         self.written_button = button(
-            "I have written it down", "writtenButton"
+            "I have written them down", "writtenButton"
         )
         layout.addWidget(self.written_button)
         self.error_banner = Banner("error", "errorBanner")
@@ -485,7 +557,7 @@ class CodePage(QWidget):
         self.confirm_button = button("Confirm", "confirmButton")
         self.confirm_button.setDefault(True)
         self.again_button = button(
-            "Show the code again", "againButton"
+            "Show the words again", "againButton"
         )
         button_row.addWidget(self.confirm_button)
         button_row.addWidget(self.again_button)
@@ -503,32 +575,31 @@ class CodePage(QWidget):
         self.again_button.clicked.connect(self._show_step1)
 
     def _show_code(self) -> None:
-        """Show the groups, four per line."""
-        lines = []
-        for start in range(0, len(self._groups), 4):
-            lines.append("-".join(self._groups[start:start + 4]))
-        self.code_label.setText("\n".join(lines))
+        """Show the words, five per line."""
+        self.code_label.setText(
+            "\n".join(recovery_lines(" ".join(self._words)))
+        )
 
     def _show_step2(self) -> None:
-        """Hide the code and ask for two groups."""
+        """Hide the code and ask for two words."""
         self.code_label.hide()
         self.code_label.setText("")
         self.info_label.hide()
         self.written_button.hide()
         self.error_banner.show_text("")
         self._step2.show()
-        self._pick_groups()
+        self._pick_words()
 
-    def _pick_groups(self) -> None:
-        """Pick two different groups, smaller one first."""
+    def _pick_words(self) -> None:
+        """Pick two different words, smaller one first."""
         indices = secrets.SystemRandom().sample(
-            range(len(self._groups)), 2
+            range(len(self._words)), 2
         )
         self.asked = tuple(sorted(indices))
-        self.first_label.setText(f"Group {self.asked[0] + 1}")
-        self.second_label.setText(f"Group {self.asked[1] + 1}")
-        self.first_edit.clear()
-        self.second_edit.clear()
+        self.first_label.setText(f"Word {self.asked[0] + 1}")
+        self.second_label.setText(f"Word {self.asked[1] + 1}")
+        self.first_edit.setText("")
+        self.second_edit.setText("")
         self.first_edit.setFocus()
 
     def _show_step1(self) -> None:
@@ -543,27 +614,18 @@ class CodePage(QWidget):
         self.written_button.setFocus()
 
     def _confirm(self) -> None:
-        """Check the two entered groups."""
+        """Check the two entered words."""
         if len(self.asked) != 2:
             return
-        first = self._normalise(self.first_edit.text())
-        second = self._normalise(self.second_edit.text())
-        if (
-            first == self._normalise(self._groups[self.asked[0]])
-            and second
-            == self._normalise(self._groups[self.asked[1]])
-        ):
+        typed = [
+            word_number(edit.text())
+            for edit in (self.first_edit, self.second_edit)
+        ]
+        if typed == [word_number(self._words[place]) for place in self.asked]:
             self.error_banner.show_text("")
             self.confirmed.emit()
         else:
             self.error_banner.show_text(
-                "This does not match the code. Look at "
-                "your paper and try again."
+                "This does not match. Look at your paper "
+                "and try again."
             )
-
-    @staticmethod
-    def _normalise(text: str) -> str:
-        """Ignore case, spaces and dashes in a group."""
-        return "".join(
-            char for char in text if char != " " and char != "-"
-        ).casefold()

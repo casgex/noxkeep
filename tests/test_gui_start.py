@@ -356,9 +356,161 @@ class SetupPageTests(unittest.TestCase):
         page.set_busy(False)
         self.assertTrue(widget(page, QPushButton, "okButton").isEnabled())
 
+    def test_code_hint_and_show_box_only_for_recover(self):
+        page = self.make(True)
+        hint = widget(page, QLabel, "codeHint")
+        self.assertEqual(hint.text(), "")
+        box = widget(page, QCheckBox, "showCodeBox")
+        self.assertEqual(box.text(), "Show what I type")
+        self.assertFalse(box.isChecked())
+        plain = self.make(False)
+        self.assertIsNone(plain.findChild(QLabel, "codeHint"))
+        self.assertIsNone(plain.findChild(QCheckBox, "showCodeBox"))
+
+    def test_show_code_box_toggles_echo_mode(self):
+        page = self.make(True)
+        edit = widget(page, QLineEdit, "codeEdit")
+        box = widget(page, QCheckBox, "showCodeBox")
+        self.assertEqual(edit.echoMode(), QLineEdit.EchoMode.Password)
+        box.setChecked(True)
+        self.assertEqual(edit.echoMode(), QLineEdit.EchoMode.Normal)
+        box.setChecked(False)
+        self.assertEqual(edit.echoMode(), QLineEdit.EchoMode.Password)
+        box.click()
+        self.assertEqual(edit.echoMode(), QLineEdit.EchoMode.Normal)
+        box.click()
+        self.assertEqual(edit.echoMode(), QLineEdit.EchoMode.Password)
+
+    def set_hint(self, page, text):
+        """Type text in codeEdit and return the hint shown."""
+        widget(page, QLineEdit, "codeEdit").setText(text)
+        return widget(page, QLabel, "codeHint").text()
+
+    def test_code_hint_counts_finished_words(self):
+        page = self.make(True)
+        cases = (
+            ("", ""),
+            ("abandon amount ", "2 of 25 words"),
+            ("abandon amount li", "2 of 25 words"),
+            (
+                "1. Abandon, 2. AMOUNT\n3. liar ",
+                "3 of 25 words",
+            ),
+        )
+        for text, expected in cases:
+            with self.subTest(text=text):
+                self.assertEqual(self.set_hint(page, text), expected)
+
+    def test_code_hint_ignores_old_style_code(self):
+        page = self.make(True)
+        old = (
+            "ABCD-EFGH-IJKL-MNOP-QRST-UVWX-YZ23-4567-"
+            "ABCD-EFGH-IJKL-MNOP-QRST-UVWX"
+        )
+        self.assertEqual(self.set_hint(page, old), "")
+
+    def test_code_hint_reports_first_unknown_word(self):
+        page = self.make(True)
+        cases = (
+            (
+                "abandon amount rivr ",
+                "Word 3 is not on the list.",
+            ),
+            (
+                "abandon rivr amount liar",
+                "Word 2 is not on the list.",
+            ),
+        )
+        for text, expected in cases:
+            with self.subTest(text=text):
+                self.assertEqual(self.set_hint(page, text), expected)
+
+    def test_code_hint_full_and_extra_words(self):
+        page = self.make(True)
+        code = (
+            "abandon amount liar amount expire adjust "
+            "cage candy arch gather drum bullet absurd "
+            "math era live bid rhythm alien crouch "
+            "range attend journey true fashion"
+        )
+        self.assertEqual(self.set_hint(page, code), "25 of 25 words")
+        self.assertEqual(
+            self.set_hint(page, code + " zebra"), "26 of 25 words"
+        )
+
+    def test_code_hint_never_echoes_typed_words(self):
+        page = self.make(True)
+        for text in (
+            "abandon amount ",
+            "abandon amount rivr ",
+            "abandon rivr amount liar",
+            "1. Abandon, 2. AMOUNT\n3. liar ",
+            "zebra xxxx",
+        ):
+            with self.subTest(text=text):
+                hint = self.set_hint(page, text)
+                for word in (
+                    "abandon", "amount", "rivr", "liar", "zebra", "xxxx"
+                ):
+                    self.assertNotIn(word, hint.lower())
+
+    def test_forget_secrets_clears_code_and_hint(self):
+        page = self.make(True)
+        edit = widget(page, QLineEdit, "codeEdit")
+        box = widget(page, QCheckBox, "showCodeBox")
+        self.assertEqual(
+            self.set_hint(page, "abandon amount "), "2 of 25 words"
+        )
+        box.setChecked(True)
+        page.forget_secrets()
+        self.assertEqual(edit.text(), "")
+        self.assertEqual(widget(page, QLabel, "codeHint").text(), "")
+        self.assertFalse(box.isChecked())
+
+    def test_forgotten_code_does_not_come_back(self):
+        """Neither with Ctrl+Z nor by showing the field."""
+        for ticked in (False, True):
+            with self.subTest(ticked=ticked):
+                page = self.make(True)
+                page.show()
+                box = widget(page, QCheckBox, "showCodeBox")
+                box.setChecked(ticked)
+                edit = widget(page, QLineEdit, "codeEdit")
+                QTest.keyClicks(edit, "abandon amount")
+                self.assertEqual(edit.text(), "abandon amount")
+                page.forget_secrets()
+                box.setChecked(True)
+                QTest.keyClick(
+                    edit, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier
+                )
+                self.assertEqual(edit.text(), "")
+
+    def test_keyboards_must_not_learn_the_code(self):
+        page = self.make(True)
+        edit = widget(page, QLineEdit, "codeEdit")
+        for ticked in (False, True, False):
+            widget(page, QCheckBox, "showCodeBox").setChecked(ticked)
+            for hint in (
+                Qt.InputMethodHint.ImhSensitiveData,
+                Qt.InputMethodHint.ImhNoPredictiveText,
+            ):
+                self.assertTrue(edit.inputMethodHints() & hint)
+
+    def test_busy_disables_show_code_box(self):
+        page = self.make(True)
+        box = widget(page, QCheckBox, "showCodeBox")
+        page.set_busy(True)
+        self.assertFalse(box.isEnabled())
+        page.set_busy(False)
+        self.assertTrue(box.isEnabled())
+
 
 class CodePageTests(unittest.TestCase):
-    CODE = "AAAA-BBBB-CCCC-DDDD-EEEE-FFFF-GGGG-HHHH"
+    CODE = (
+        "abandon amount liar amount expire adjust cage candy arch "
+        "gather drum bullet absurd math era live bid rhythm alien "
+        "crouch range attend journey true fashion"
+    )
 
     def setUp(self):
         self.page = CodePage(self.CODE)
@@ -367,32 +519,79 @@ class CodePageTests(unittest.TestCase):
     def tearDown(self):
         self.page.close()
 
+    @property
+    def words(self):
+        """The code as a list of its 25 words."""
+        return self.CODE.split()
+
     def go_step2(self):
         widget(self.page, QPushButton, "writtenButton").click()
         return self.page.asked
 
-    def test_step1_layout_and_asked_empty(self):
+    def answer(self, first, second):
+        """Put both answers in their fields."""
+        widget(self.page, QLineEdit, "firstEdit").setText(first)
+        widget(self.page, QLineEdit, "secondEdit").setText(second)
+
+    def expected_tokens(self):
+        """Numbered word tokens as shown on the code label."""
+        tokens = []
+        for number, word in enumerate(self.words, start=1):
+            tokens.extend((str(number), word))
+        return tokens
+
+    def test_step1_shows_five_lines_of_five_words(self):
         label = widget(self.page, QLabel, "codeLabel")
+        lines = label.text().splitlines()
+        self.assertEqual(len(lines), 5)
         self.assertEqual(
-            label.text(),
-            "AAAA-BBBB-CCCC-DDDD\nEEEE-FFFF-GGGG-HHHH",
+            lines[0].split(),
+            ["1", "abandon", "2", "amount", "3", "liar",
+             "4", "amount", "5", "expire"],
         )
+        self.assertEqual(
+            lines[-1].split(),
+            ["21", "range", "22", "attend", "23", "journey",
+             "24", "true", "25", "fashion"],
+        )
+        for line in lines:
+            self.assertEqual(len(line.split()), 10)
+        self.assertEqual(label.text().split(), self.expected_tokens())
         self.assertEqual(self.page.asked, ())
+
+    def test_code_label_cannot_be_selected(self):
+        label = widget(self.page, QLabel, "codeLabel")
         self.assertEqual(
             label.textInteractionFlags(),
             Qt.TextInteractionFlag.NoTextInteraction,
         )
-        self.assertFalse(label.isVisible() is False and label.isHidden())
+        self.assertFalse(label.isHidden())
 
-    def test_step2_hides_and_clears_code_label(self):
+    def test_info_label_mentions_25_words_in_order(self):
+        text = widget(self.page, QLabel, "infoLabel").text()
+        self.assertIn("25 words", text)
+        self.assertIn("in this order", text)
+
+    def test_written_hides_words_and_asks_two_words(self):
         asked = self.go_step2()
         label = widget(self.page, QLabel, "codeLabel")
         self.assertEqual(label.text(), "")
         self.assertTrue(label.isHidden())
+        self.assertEqual(
+            widget(self.page, QPushButton, "writtenButton").text(),
+            "I have written them down",
+        )
         self.assertEqual(len(asked), 2)
         self.assertLess(asked[0], asked[1])
-        groups = self.CODE.split("-")
-        self.assertTrue(all(0 <= i < len(groups) for i in asked))
+        self.assertTrue(all(0 <= i < 25 for i in asked))
+        self.assertEqual(
+            widget(self.page, QLabel, "firstLabel").text(),
+            f"Word {asked[0] + 1}",
+        )
+        self.assertEqual(
+            widget(self.page, QLabel, "secondLabel").text(),
+            f"Word {asked[1] + 1}",
+        )
         self.assertIsNotNone(
             self.page.findChild(QLineEdit, "firstEdit")
         )
@@ -400,40 +599,86 @@ class CodePageTests(unittest.TestCase):
             self.page.findChild(QLineEdit, "secondEdit")
         )
 
-    def test_wrong_group_refused_then_right_accepted(self):
+    def test_confirm_with_both_right_words(self):
         got = []
         self.page.confirmed.connect(lambda *a: got.append(a))
         asked = self.go_step2()
-        groups = self.CODE.split("-")
-        wrong = "XXXX" if groups[asked[0]] != "XXXX" else "YYYY"
-        widget(self.page, QLineEdit, "firstEdit").setText(wrong)
-        widget(self.page, QLineEdit, "secondEdit").setText(groups[asked[1]])
-        widget(self.page, QPushButton, "confirmButton").click()
-        self.assertEqual(got, [])
-        banner = widget(self.page, QWidget, "errorBanner")
-        self.assertFalse(banner.isHidden())
-        self.assertEqual(
-            banner.text(),
-            "This does not match the code. Look at your paper "
-            "and try again.",
-        )
-        first = " " + groups[asked[0]].lower() + " "
-        second = groups[asked[1]].lower() + " - "
-        widget(self.page, QLineEdit, "firstEdit").setText(first)
-        widget(self.page, QLineEdit, "secondEdit").setText(second)
+        self.answer(self.words[asked[0]], self.words[asked[1]])
         widget(self.page, QPushButton, "confirmButton").click()
         self.assertEqual(got, [()])
 
-    def test_again_returns_to_step1_and_reasks(self):
+    def test_confirm_accepts_prefix_capitals_and_spaces(self):
+        got = []
+        self.page.confirmed.connect(lambda *a: got.append(a))
+        asked = self.go_step2()
+        first = "  " + self.words[asked[0]][:4].upper() + " "
+        second = " " + self.words[asked[1]][:4].upper() + "  "
+        self.answer(first, second)
+        widget(self.page, QPushButton, "confirmButton").click()
+        self.assertEqual(got, [()])
+
+    def test_enter_in_a_field_confirms(self):
+        got = []
+        self.page.confirmed.connect(lambda *a: got.append(a))
+        asked = self.go_step2()
+        first = widget(self.page, QLineEdit, "firstEdit")
+        second = widget(self.page, QLineEdit, "secondEdit")
+        first.setText(self.words[asked[0]])
+        second.setText(self.words[asked[1]])
+        first.setFocus()
+        QTest.keyClick(first, Qt.Key.Key_Return)
+        self.assertEqual(got, [()])
+
+    def test_wrong_answers_are_refused(self):
+        got = []
+        self.page.confirmed.connect(lambda *a: got.append(a))
+        asked = self.go_step2()
+        right_first = self.words[asked[0]]
+        right_second = self.words[asked[1]]
+        other = next(
+            word for word in self.words
+            if word not in (right_first, right_second)
+        )
+        cases = (
+            ("another word", other, right_second),
+            ("another second word", right_first, other),
+            ("not on the list", "xxxx", right_second),
+            ("unknown prefix", right_first, "rivr"),
+            ("empty first", "", right_second),
+            ("empty second", right_first, ""),
+            ("both empty", "", ""),
+            ("wrong ending", right_first + "x", right_second),
+            ("wrong ending second", right_first, right_second + "s"),
+        )
+        if right_first != right_second:
+            cases += (("swapped", right_second, right_first),)
+        for name, first, second in cases:
+            with self.subTest(name=name):
+                self.answer(first, second)
+                widget(self.page, QPushButton, "confirmButton").click()
+                self.assertEqual(got, [])
+                banner = widget(self.page, QWidget, "errorBanner")
+                self.assertFalse(banner.isHidden())
+                self.assertEqual(
+                    banner.text(),
+                    "This does not match. Look at your paper "
+                    "and try again.",
+                )
+
+    def test_again_shows_words_and_clears_asked(self):
         self.go_step2()
+        self.assertEqual(
+            widget(self.page, QPushButton, "againButton").text(),
+            "Show the words again",
+        )
         widget(self.page, QPushButton, "againButton").click()
         label = widget(self.page, QLabel, "codeLabel")
         self.assertFalse(label.isHidden())
-        self.assertEqual(label.text(),
-                         "AAAA-BBBB-CCCC-DDDD\nEEEE-FFFF-GGGG-HHHH")
+        self.assertEqual(label.text().split(), self.expected_tokens())
         self.assertEqual(self.page.asked, ())
         asked = self.go_step2()
         self.assertEqual(len(asked), 2)
+        self.assertLess(asked[0], asked[1])
 
 
 if __name__ == "__main__":

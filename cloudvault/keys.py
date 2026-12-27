@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import tempfile
 import unicodedata
 from dataclasses import dataclass
@@ -26,6 +27,7 @@ from cloudvault._files import (
     open_regular,
     write_all,
 )
+from cloudvault._words import WORDS
 from cloudvault.errors import KeyFileError, RecoveryCodeError
 
 _MAX_KEY_FILE_SIZE = 64 * 1024
@@ -33,6 +35,15 @@ _RECOVERY_PREFIX = b"cloudvault recovery v1"
 _HEX_DIGITS = frozenset("0123456789abcdef")
 _RECOVERY_TRANSLATION = str.maketrans({"0": "O", "1": "I", "8": "B"})
 _BASE32_DIGITS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567")
+WORD_COUNT = 25
+_WORD_BITS = 11
+_CHECK_BITS = WORD_COUNT * _WORD_BITS - 256
+_WORDS_PREFIX = b"cloudvault recovery words v1"
+# Four letters are enough to tell the words apart.
+_BY_START = {word[:4]: number for number, word in enumerate(WORDS)}
+# Between words: numbers, white space, and signs that lists have.
+_WORD_BREAK_RE = re.compile(r"[\s\d.,;:()\-\u2010-\u2015\u2212]+")
+_INVISIBLE_RE = re.compile("[\u00ad\u200b-\u200d\u2060\ufeff]")
 
 
 @dataclass(frozen=True)
@@ -116,12 +127,88 @@ def change_passphrase(
         raise
 
 
+def _word_checksum(key: bytes) -> int:
+    """Return the number that finds mistakes in the words of ``key``."""
+    digest = hashlib.sha256(_WORDS_PREFIX + key).digest()
+    return int.from_bytes(digest, "big") >> (256 - _CHECK_BITS)
+
+
 def to_recovery_code(master_key: bytes) -> str:
-    """Encode a master key as a grouped, upper-case recovery code."""
+    """Encode a master key as a recovery code of 25 words."""
     key = _validate_master_key(master_key)
-    payload = key + hashlib.sha256(_RECOVERY_PREFIX + key).digest()[:3]
-    encoded = base64.b32encode(payload).decode("ascii").rstrip("=")
-    return "-".join(encoded[i : i + 4] for i in range(0, len(encoded), 4))
+    number = int.from_bytes(key, "big") << _CHECK_BITS | _word_checksum(key)
+    return " ".join(
+        WORDS[number >> shift * _WORD_BITS & (1 << _WORD_BITS) - 1]
+        for shift in reversed(range(WORD_COUNT))
+    )
+
+
+def recovery_lines(code: str) -> list[str]:
+    """Return the words of ``code`` with their numbers, five in a line."""
+    cells = [
+        f"{number:>2} {word:<8}"
+        for number, word in enumerate(code.split(), 1)
+    ]
+    return [
+        "  ".join(cells[start : start + 5]).rstrip()
+        for start in range(0, len(cells), 5)
+    ]
+
+
+def word_number(text: str) -> int | None:
+    """Return the place of a typed word in the list, or ``None``.
+
+    Four letters are enough, but what was typed must not be wrong.
+    """
+    text = text.strip().lower()
+    number = _BY_START.get(text[:4])
+    if number is None or not WORDS[number].startswith(text):
+        return None
+    return number
+
+
+def _parts(text: str) -> list[str]:
+    """Split what was typed into its words or groups."""
+    parts = _WORD_BREAK_RE.split(_INVISIBLE_RE.sub("", text))
+    return [part for part in parts if part]
+
+
+def count_words(text: str) -> int:
+    """Return how many words ``text`` has, on the list or not."""
+    return len(_parts(text))
+
+
+def read_words(text: str) -> list[int | None]:
+    """Return what :func:`word_number` finds for each word in ``text``.
+
+    The list is empty if ``text`` does not look like words, but like a
+    code from before there were words, or like something else.
+    """
+    numbers = [word_number(part) for part in _parts(text)]
+    known = sum(number is not None for number in numbers)
+    return numbers if known * 2 > len(numbers) else []
+
+
+def _from_words(numbers: list[int | None]) -> bytes:
+    """Decode the words of a recovery code."""
+    if None in numbers:
+        raise RecoveryCodeError(
+            f"word {numbers.index(None) + 1} of the recovery code is not "
+            "on the list of words"
+        )
+    if len(numbers) != WORD_COUNT:
+        raise RecoveryCodeError(
+            f"the recovery code has {WORD_COUNT} words, not {len(numbers)}"
+        )
+    value = 0
+    for number in numbers:
+        value = value << _WORD_BITS | number
+    key = (value >> _CHECK_BITS).to_bytes(32, "big")
+    if value & (1 << _CHECK_BITS) - 1 != _word_checksum(key):
+        raise RecoveryCodeError(
+            "a word of the recovery code is wrong or in the wrong place"
+        )
+    return key
 
 
 def _is_recovery_separator(ch: str) -> bool:
@@ -137,9 +224,14 @@ def _is_recovery_separator(ch: str) -> bool:
 
 
 def from_recovery_code(code: str) -> bytes:
-    """Decode a recovery code, ignoring case and separators."""
+    """Decode a recovery code, ignoring case and separators.
+
+    Codes from before there were words have 14 groups of 4 characters.
+    """
     if not isinstance(code, str):
         raise RecoveryCodeError("invalid recovery code")
+    if numbers := read_words(code):
+        return _from_words(numbers)
     cleaned = "".join(
         ch for ch in code if not _is_recovery_separator(ch)
     )

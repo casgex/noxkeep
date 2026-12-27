@@ -14,20 +14,30 @@ init tests each need their own fresh vault, so they create one per test.
 import contextlib
 import io
 import os
+import pty
 import re
+import select
 import shutil
+import signal
+import sys
 import tempfile
+import termios
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from cloudvault.cli import main
+from cloudvault.cli import _ask_recovery_code, main
+from cloudvault.errors import RecoveryCodeError
+from cloudvault.vault import open_vault
+
+from tests.test_keys import old_recovery_code
 
 
 PASS = "test-passphrase-12345"
 WRONG_PASS = "wrong-passphrase-67890"
 NEW_PASS = "new-passphrase-abcdef"
-RECOVERY_RE = re.compile(r"^([A-Z2-7]{4}-){13}[A-Z2-7]{4}$")
+RECOVERY_RE = re.compile(r"([0-9]{1,2} [a-z]{3,8} *){5}")
 WRONG_RECOVERY_CODE = "-".join(["AAAA"] * 14)
 
 
@@ -65,6 +75,7 @@ class CliTestCase(unittest.TestCase):
         """
         out, err = io.StringIO(), io.StringIO()
         with patch("getpass.getpass", side_effect=list(inputs)), \
+                patch("cloudvault.cli._open_terminal", return_value=None), \
                 contextlib.redirect_stdout(out), \
                 contextlib.redirect_stderr(err):
             code = main(list(argv))
@@ -78,21 +89,25 @@ class CliTestCase(unittest.TestCase):
         )
 
     @staticmethod
-    def init_recover_vault(vault, cloud, recovery_code, passphrase):
+    def init_recover_vault(vault, cloud, answers, passphrase):
         return CliTestCase.run_cli(
             [
                 "--vault", str(vault), "init", "--remote", str(cloud),
                 "--recover",
             ],
-            [recovery_code, passphrase, passphrase],
+            [*answers, passphrase, passphrase],
         )
 
     @staticmethod
     def extract_recovery_code(stdout):
-        for line in stdout.splitlines():
-            if RECOVERY_RE.fullmatch(line.strip()):
-                return line.strip()
-        raise AssertionError(f"no recovery code line in stdout: {stdout!r}")
+        lines = [
+            line.strip()
+            for line in stdout.splitlines()
+            if RECOVERY_RE.fullmatch(line.strip())
+        ]
+        if len(lines) != 5:
+            raise AssertionError(f"no recovery code in stdout: {stdout!r}")
+        return lines
 
     @staticmethod
     def write_file(path, data):
@@ -123,14 +138,180 @@ class CliTestCase(unittest.TestCase):
 
 
 class CliInitTest(CliTestCase):
-    def test_init_prints_recovery_code_on_own_line(self):
+    def test_init_prints_recovery_code(self):
         code, out, err = self.init_vault(self.vault_dir, self.cloud_dir, PASS)
         self.assertEqual(code, 0, err)
         self.assert_no_traceback(err)
-        code_line = self.extract_recovery_code(out)
-        # On its own line, exactly 14 groups of 4 characters.
-        self.assertIn(f"\n{code_line}\n", f"\n{out}\n")
+        lines = self.extract_recovery_code(out)
+        self.assertEqual(
+            re.findall(r"\d+", " ".join(lines)),
+            [str(number) for number in range(1, 26)],
+        )
+        self.assertIn("25 words on paper", out)
         self.assertTrue(self.vault_dir.is_dir())
+
+    @contextlib.contextmanager
+    def recovering_in_a_terminal(self):
+        """Run ``init --recover`` in a terminal of its own."""
+        env = {
+            **os.environ,
+            "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+        }
+        pid, terminal = pty.fork()
+        if pid == 0:
+            os.execve(sys.executable, [
+                sys.executable, "-B", "-m", "cloudvault",
+                "--vault", str(self.vault_dir), "init", "--recover",
+                "--remote", str(self.cloud_dir),
+            ], env)
+        try:
+            self.pid = pid
+            yield terminal
+        finally:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+            os.close(terminal)
+
+    def read_until(self, terminal, text):
+        """Return what the terminal shows up to ``text``."""
+        shown = b""
+        while text not in shown:
+            if not select.select([terminal], [], [], 20)[0]:
+                self.fail(f"{text!r} is missing in {shown!r}")
+            shown += os.read(terminal, 4096)
+        return shown
+
+    def test_pasted_lines(self):
+        """All lines are read, none is shown, whenever they arrive."""
+        code, out, err = self.init_vault(self.vault_dir, self.cloud_dir, PASS)
+        self.assertEqual(code, 0, err)
+        lines = [f"{x}\n".encode() for x in self.extract_recovery_code(out)]
+        words = re.findall(rb"[a-z]+", b"".join(lines))
+        for name, pieces in (
+            ("at once", [b"".join(lines)]),
+            ("line by line", lines),
+            ("word by word", [b"%s\n" % word for word in words]),
+            ("a line too much", [b"".join(lines) + b"\n"]),
+        ):
+            self.vault_dir = self.root / name
+            with (
+                self.subTest(name),
+                self.recovering_in_a_terminal() as terminal,
+            ):
+                shown = self.read_until(terminal, b"Recovery code: ")
+                for piece in pieces:
+                    os.write(terminal, piece)
+                shown += self.read_until(terminal, b"New passphrase: ")
+                os.write(terminal, f"{PASS}\n".encode())
+                shown += self.read_until(terminal, b"Repeat passphrase: ")
+                os.write(terminal, f"{PASS}\n".encode())
+                shown += self.read_until(terminal, b"vault opened")
+                for secret in (*words, PASS.encode()):
+                    if len(secret) > 5:
+                        self.assertNotIn(secret, shown)
+
+    def test_wrong_word_is_told_before_the_passphrase(self):
+        """It is not taken for the end of the words."""
+        words = ["zebra", "xxxx", *["zebra"] * 23]
+        code, _out, err = self.run_cli(
+            ["--vault", str(self.vault_dir), "init", "--recover",
+             "--remote", str(self.cloud_dir)],
+            words,
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("word 2 of the recovery code is not on", err)
+        self.assertNotIn("xxxx", err)
+
+        prompts = []
+        answers = iter(words)
+
+        def ask(prompt, more=False):
+            prompts.append(prompt)
+            return next(answers)
+
+        with self.assertRaises(RecoveryCodeError):
+            _ask_recovery_code(ask)
+        self.assertEqual(
+            prompts[:3],
+            ["Recovery code: ", "More words (1 of 25): ",
+             "More words (2 of 25): "],
+        )
+        self.assertEqual(len(prompts), 25)
+
+    def echoes(self, terminal, on=False):
+        """Return if the terminal shows what is typed, or turn it on."""
+        mode = termios.tcgetattr(terminal)
+        if on:
+            mode[3] |= termios.ECHO
+            termios.tcsetattr(terminal, termios.TCSANOW, mode)
+        return bool(mode[3] & termios.ECHO)
+
+    def test_hidden_again_after_a_pause(self):
+        """After Ctrl+Z, a shell lets the terminal show what is typed."""
+        with self.recovering_in_a_terminal() as terminal:
+            self.read_until(terminal, b"Recovery code: ")
+            os.kill(self.pid, signal.SIGSTOP)
+            os.waitpid(self.pid, os.WUNTRACED)
+            self.assertTrue(self.echoes(terminal, on=True))
+            os.kill(self.pid, signal.SIGCONT)
+            end = time.monotonic() + 20
+            while self.echoes(terminal):
+                self.assertLess(time.monotonic(), end)
+                time.sleep(0.01)
+            # Each question makes sure of it, too.
+            self.echoes(terminal, on=True)
+            os.write(terminal, b"zebra\n")
+            self.read_until(terminal, b"More words")
+            self.assertFalse(self.echoes(terminal))
+
+    def test_terminal_closed_at_a_question(self):
+        errors = self.root / "errors"
+        for number, answer in enumerate((b"", b"zebra\n")):
+            pid, terminal = pty.fork()
+            if pid == 0:
+                os.dup2(os.open(errors, os.O_WRONLY | os.O_CREAT), 2)
+                os.chdir(Path(__file__).resolve().parents[1])
+                os.execv(sys.executable, [
+                    sys.executable, "-B", "-m", "cloudvault",
+                    "--vault", str(self.vault_dir), "init", "--recover",
+                    "--remote", str(self.cloud_dir),
+                ])
+            with self.subTest(number):
+                try:
+                    self.read_until(terminal, b"Recovery code: ")
+                    if answer:
+                        os.write(terminal, answer)
+                        self.read_until(terminal, b"More words")
+                finally:
+                    os.close(terminal)
+                    status = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+                self.assertEqual(status, 128 + signal.SIGHUP)
+                self.assertEqual(errors.read_text(), "")
+
+    def test_a_crash_writes_no_memory_to_a_file(self):
+        with self.recovering_in_a_terminal() as terminal:
+            self.read_until(terminal, b"Recovery code: ")
+            limits = Path(f"/proc/{self.pid}/limits").read_text()
+            self.assertRegex(limits, r"Max core file size +0 +0 ")
+
+    def test_terminal_shows_typing_again_afterwards(self):
+        for name, answer, message in (
+            ("wrong", b"zebra\n\n", b"has 25 words, not 1"),
+            ("Ctrl+C", b"\x03", b"interrupted"),
+            ("Ctrl+D", b"\x04", b"no passphrase given"),
+        ):
+            with (
+                self.subTest(name),
+                self.recovering_in_a_terminal() as terminal,
+            ):
+                self.read_until(terminal, b"Recovery code: ")
+                self.assertFalse(self.echoes(terminal))
+                os.write(terminal, answer)
+                self.read_until(terminal, message)
+                end = time.monotonic() + 20
+                while not self.echoes(terminal):
+                    self.assertLess(time.monotonic(), end)
+                    time.sleep(0.01)
 
     def test_init_then_list_is_empty(self):
         code, _, err = self.init_vault(self.vault_dir, self.cloud_dir, PASS)
@@ -216,13 +397,38 @@ class CliInitTest(CliTestCase):
         self.assertEqual(code, 0, err)
         self.assertIn("uploaded: doc.txt", out)
 
-        second = self.root / "vault2"
+        # In one line, or as it is printed.
+        words = re.findall("[a-z]+", " ".join(recovery_code))
+        for name, answers in (
+            ("other", [" ".join(recovery_code)]),
+            ("lines", [" ".join(words[:12]), " ".join(words[12:])]),
+            ("vault2", recovery_code),
+        ):
+            second = self.root / name
+            code, out, err = self.init_recover_vault(
+                second, self.cloud_dir, answers, NEW_PASS
+            )
+            self.assertEqual(code, 0, err)
+            self.assert_no_traceback(err)
+            for line in recovery_code:
+                self.assertNotIn(line, out + err)
+
+        # Codes from before there were words are still good.
+        key = open_vault(self.vault_dir, PASS).master_key
         code, out, err = self.init_recover_vault(
-            second, self.cloud_dir, recovery_code, NEW_PASS
+            self.root / "old", self.cloud_dir, [old_recovery_code(key)],
+            NEW_PASS,
         )
         self.assertEqual(code, 0, err)
-        self.assert_no_traceback(err)
-        self.assertNotIn(recovery_code, out + err)
+
+        # An empty line ends it.
+        code, out, err = self.init_recover_vault(
+            self.root / "third", self.cloud_dir, [*recovery_code[:4], ""],
+            NEW_PASS,
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("has 25 words, not 20", err)
+        self.assert_nothing_created(self.root / "third")
 
         code, out, err = self.run_cli(
             ["--vault", str(second), "list"], [NEW_PASS]

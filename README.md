@@ -28,7 +28,7 @@ The vault also keeps an encrypted index of the files stored. The index is encryp
 - Close databases and virtual machines before encrypting. Files changed through a memory mapping are not safe.
 - Restored files do not keep permissions. They get mode 0600.
 - CloudVault is not protected against malware on the computer.
-- Write down the recovery code when you make a vault. It is shown only once.
+- Write down the recovery code when you make a vault: 25 English words, in their order. It is shown only once.
 - Uploading a file again replaces the old version. There is no history of old versions.
 - An upload leaves out files that did not change since the last one. When CloudVault is not sure, it sends the file. The first upload from a computer sends everything.
 - A file changed less than a minute before an upload is sent again by the next one, even if it did not change after that.
@@ -73,7 +73,7 @@ It uses the same vault as the commands, `~/.local/share/cloudvault`. `--vault FO
 - To restore, select files or folders. A selected folder is restored as a whole, also the files that a search hides. Existing files are only replaced if you tick the box.
 - The window locks after 10 minutes without use, but not during an upload or restore. Lock the screen of your computer too when you leave it.
 - Stop cleaning up, near the end of an upload, only leaves old encrypted files in the cloud. They take space but do no harm.
-- After making a vault, write the recovery code on paper. The window asks for two parts of it. If you close the window before that, it shows the code again when you unlock. Make sure nobody sees your screen, also not through screen sharing.
+- After making a vault, write the 25 words of the recovery code on paper. The window asks for two of them. If you close the window before that, it shows the code again when you unlock. Make sure nobody sees your screen, also not through screen sharing.
 - The desktop can remember which folders you opened in file dialogs, and names you copy with Ctrl+C stay on the clipboard after locking.
 
 To open it from the start menu, run this once from the project folder:
@@ -180,6 +180,10 @@ Use `init --recover` to open the same vault on a new computer. Use the same targ
 
 It first asks for the recovery code. Then it asks for the new passphrase twice.
 
+- Type the 25 words in their order. The commands also take them in several lines. The first four letters of a word are enough, and capitals do not matter. If a word is not on the list, the message says which one, for example "word 7".
+- Vaults made with an older version have a code of 14 groups, such as `K7QM-…`. It keeps working, in the window and in the commands.
+- The words are not a crypto wallet. Never type them into a wallet or on a website.
+
 ## Use from Python
 
 Run this from the project folder. It works only inside a temporary folder. It never prints the key or the recovery code.
@@ -242,6 +246,7 @@ with TemporaryDirectory() as tmp:
 | `cloudvault/control.py` | Progress and Cancel, used by the window. |
 | `cloudvault/_text.py` | Makes names safe to show. |
 | `cloudvault/_files.py` | Low-level helpers for safe file replacement. |
+| `cloudvault/_words.py` | The list of words for the recovery code. |
 | `cloudvault/container.py` | Encrypts and decrypts files, and reads metadata. |
 | `cloudvault/errors.py` | Error types used by the other modules. |
 | `cloudvault/keys.py` | Master keys, key files, passphrases and recovery codes. |
@@ -257,4 +262,4 @@ See [DESIGN.md](DESIGN.md) for the full security design.
 
 Copyright (C) 2026 Casi
 
-CloudVault is free software under the GNU General Public License, version 3. See [LICENSE](LICENSE) for the full text. It comes without any warranty.
+CloudVault is free software under the GNU General Public License, version 3. See [LICENSE](LICENSE) for the full text. It comes without any warranty. The word list in `cloudvault/_words.py` comes from [BIP39](https://github.com/bitcoin/bips/blob/master/bip-0039.mediawiki) and is under the MIT License, which is in that file.

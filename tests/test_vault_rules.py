@@ -459,6 +459,7 @@ class TestCliRules(unittest.TestCase):
                 "getpass.getpass",
                 side_effect=[cli_tests.PASS, cli_tests.PASS],
             ),
+            patch("cloudvault.cli._open_terminal", return_value=None),
             patch("sys.stdout", _FailingStdout(exc)),
             contextlib.redirect_stderr(err),
         ):

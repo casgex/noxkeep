@@ -48,6 +48,7 @@ try:  # package import:  python -m unittest tests.test_hiding
         _pattern,
         independent_decrypt,
     )
+    from tests.test_keys import old_recovery_code
 except ImportError:  # top-level import:  python -m unittest test_hiding
     from test_container import (
         CHUNK,
@@ -57,6 +58,7 @@ except ImportError:  # top-level import:  python -m unittest test_hiding
         _pattern,
         independent_decrypt,
     )
+    from test_keys import old_recovery_code
 
 FAST = KdfParams(memory_kib=64, iterations=1, lanes=1)
 PASS = "correct horse battery staple"          # >= 12 characters
@@ -389,7 +391,7 @@ class TestRecoveryCodeSeparators(unittest.TestCase):
     )
 
     def test_separator_between_groups_accepted(self):
-        code = to_recovery_code(KNOWN_KEY)
+        code = old_recovery_code(KNOWN_KEY)
         for name, separator in self.SEPARATORS:
             with self.subTest(separator=name):
                 self.assertEqual(
@@ -397,7 +399,7 @@ class TestRecoveryCodeSeparators(unittest.TestCase):
                     KNOWN_KEY)
 
     def test_foreign_letter_refused(self):
-        code = to_recovery_code(KNOWN_KEY)
+        code = old_recovery_code(KNOWN_KEY)
         variants = {
             # A foreign letter where a group separator belongs.
             "foreign letter for separator": code.replace("-", "é"),
