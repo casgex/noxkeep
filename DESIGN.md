@@ -261,7 +261,7 @@ Secrets:
 
 Folders: "New folder…" uses the only selected folder, or the one that the selected file is in, else the top. The menu of a right click uses the clicked row, and selects it if it was not selected; an empty place means the top. The window shows the new list that `create_folder` returned without reading it again, so warnings from the last reading stay. If it fails after sending has begun, the list is not shown any more until it is read again.
 
-Dropping files on a folder uploads into it, anywhere else to the top; the line below the list shows the folder while dragging, and the next screen names it before anything is sent.
+Dropping files on a folder uploads into it, anywhere else to the top; while dragging, the row of the folder has a frame and the line below the list names it (not while a task runs, because nothing dropped is used then), and the next screen names it before anything is sent.
 
 Deleting: the button is never the default one. The question has the number and size of all files, also in folders, and the number of folders without files, says how many a search hides, and has "Back" as the default for Enter and Escape. What is deleted are the entries counted in the question, not the names again. Locking closes the question without deleting.
 

@@ -8,7 +8,9 @@ from typing import Sequence
 from PySide6.QtCore import (
     QItemSelectionModel,
     QModelIndex,
+    QPersistentModelIndex,
     QPoint,
+    QRectF,
     QSortFilterProxyModel,
     QTimer,
     Qt,
@@ -16,12 +18,17 @@ from PySide6.QtCore import (
     Signal,
 )
 from PySide6.QtGui import (
+    QColor,
     QDragEnterEvent,
     QContextMenuEvent,
     QDragLeaveEvent,
     QDragMoveEvent,
     QDropEvent,
     QIcon,
+    QPainter,
+    QPaintEvent,
+    QPalette,
+    QPen,
     QStandardItem,
     QStandardItemModel,
 )
@@ -64,6 +71,54 @@ def paths_from_urls(urls: list[QUrl]) -> list[Path]:
         if raw.startswith(b"/"):
             result.append(Path(os.fsdecode(raw)))
     return result
+
+
+class FilesView(QTreeView):
+    """A tree that can mark the folder that dragged files go into."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        """Create the tree without a marked folder."""
+        super().__init__(parent)
+        self._target = QPersistentModelIndex()
+
+    def mark(self, index: QModelIndex) -> None:
+        """Mark the row of ``index``, or none with an invalid index."""
+        self._target = QPersistentModelIndex(index)
+        self.viewport().update()
+
+    def marked_row(self) -> QRectF:
+        """Return where the marked row is, empty if there is none."""
+        if not self._target.isValid():
+            return QRectF()
+        row = self.visualRect(QModelIndex(self._target))
+        if row.isEmpty():
+            return QRectF()
+        row.setLeft(0)
+        row.setRight(self.viewport().width() - 1)
+        return QRectF(row)
+
+    def paintEvent(self, event: QPaintEvent) -> None:
+        """Draw the tree, then a frame over the marked row."""
+        super().paintEvent(event)
+        row = self.marked_row()
+        if row.isEmpty():
+            return
+        palette = self.palette()
+        strong = palette.color(QPalette.ColorRole.Highlight)
+        light = QColor(strong)
+        light.setAlpha(70)
+        painter = QPainter(self.viewport())
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(QPen(strong, 2))
+        painter.setBrush(light)
+        painter.drawRoundedRect(row.adjusted(1, 1, -1, -1), 4, 4)
+        if self.selectionModel().isSelected(QModelIndex(self._target)):
+            # The row has the same color already, so add a ring inside.
+            ring = palette.color(QPalette.ColorRole.HighlightedText)
+            painter.setPen(QPen(ring, 2))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRoundedRect(row.adjusted(4, 4, -4, -4), 3, 3)
+        painter.end()
 
 
 class FilesPage(QWidget):
@@ -125,7 +180,7 @@ class FilesPage(QWidget):
         )
         self._warnings_button.hide()
 
-        self._files_view = QTreeView()
+        self._files_view = FilesView()
         self._files_view.setObjectName("filesView")
         self._files_view.setSelectionMode(
             QAbstractItemView.SelectionMode.ExtendedSelection
@@ -257,6 +312,7 @@ class FilesPage(QWidget):
 
         ``folders`` are the created ones, which can be empty.
         """
+        self._end_drag()
         self._known = True
         self._folders = sorted(folders)
         self._entries = sorted(entries, key=lambda entry: entry.path)
@@ -388,6 +444,7 @@ class FilesPage(QWidget):
     def set_busy(self, busy: bool) -> None:
         """Disable all inputs and buttons while ``busy``."""
         self._busy = busy
+        self._end_drag()
         self._update_buttons()
 
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:
@@ -399,10 +456,12 @@ class FilesPage(QWidget):
         """Accept a move only when it has local file URLs."""
         if self._has_local_file(event):
             event.acceptProposedAction()
-            folder = self._drop_folder(event)
+            # While busy, nothing that is dropped is used.
+            folder = "" if self._busy else self._drop_folder(event)
             if folder == self._drop_target:
                 return  # Counting a large selection takes long.
             self._drop_target = folder
+            self._mark(folder)
             if folder:
                 self._selection_label.setText(
                     f'Upload to "{escape_text(folder)}"'
@@ -414,10 +473,19 @@ class FilesPage(QWidget):
         """Stop showing where the files would go."""
         self._end_drag()
 
+    def _mark(self, folder: str) -> None:
+        """Mark the row of ``folder``, or none with ""."""
+        index = QModelIndex()
+        if folder:
+            item = self._folder_items[folder]
+            index = self._proxy.mapFromSource(item.index())
+        self._files_view.mark(index)
+
     def _end_drag(self) -> None:
         """Show the selection again instead of the folder."""
         if self._drop_target:
             self._drop_target = ""
+            self._mark("")
             self._update_selection_label()
 
     def _drop_folder(self, event: QDropEvent) -> str:

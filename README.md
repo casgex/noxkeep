@@ -69,7 +69,7 @@ The second line lets the environment in `.venv` see PySide6. It keeps what is al
 It uses the same vault as the commands, `~/.local/share/cloudvault`. `--vault FOLDER` chooses another one. The window needs rclone too, as the commands do. It can connect a [OneDrive](#onedrive) or [Google Drive](#google-drive) account by itself; for others, set up rclone first.
 
 - Drag files or folders into the window, or press Upload. Several things are uploaded together, and Cancel undoes all of them.
-- Upload puts things at the top of the vault. To put them into a folder, drag them onto it, or right-click it and choose Upload here…
+- Upload puts things at the top of the vault. To put them into a folder, drag them onto it (it lights up), or right-click it and choose Upload here…
 - A file or folder with a name that is already in that place replaces or updates that one, even if it comes from another place. The upload screen shows this before it starts.
 - To restore, select files or folders. A selected folder is restored as a whole, also the files that a search hides. Existing files are only replaced if you tick the box.
 - To delete, select files or folders and press Delete…, see [Delete files](#delete-files).

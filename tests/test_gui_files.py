@@ -17,6 +17,7 @@ try:
         QDragLeaveEvent,
         QDragMoveEvent,
         QDropEvent,
+        QPalette,
     )
     from PySide6.QtWidgets import (
         QApplication,
@@ -666,6 +667,71 @@ class FilesPageTests(unittest.TestCase):
             for path in ("zeta.txt", "docs/a.txt", "zeta.txt"):
                 self.drop(indices[path], QDragMoveEvent)
             update.assert_not_called()
+
+    def test_folder_under_the_drag_is_marked(self):
+        indices = self.show_folders()
+
+        def marked():
+            row = self.view.marked_row()
+            return None if row.isEmpty() else (row.top(), row.width())
+
+        def expected(path):
+            top = self.view.visualRect(indices[path]).top()
+            return top, self.view.viewport().width()
+
+        def picture():
+            return self.view.viewport().grab().toImage()
+
+        plain = picture()
+        self.assertIsNone(marked())
+        for path in ("docs", "docs/new", "photos"):
+            self.drop(indices[path], QDragMoveEvent)
+            self.assertEqual(marked(), expected(path))
+            self.assertNotEqual(picture(), plain)
+        for path in ("docs/a.txt", None):
+            self.drop(indices["photos"], QDragMoveEvent)
+            self.drop(path and indices[path], QDragMoveEvent)
+            self.assertIsNone(marked())
+            self.assertEqual(picture(), plain)
+        self.drop(indices["docs"], QDragMoveEvent)
+        self.page.dragLeaveEvent(QDragLeaveEvent())
+        self.assertEqual(picture(), plain)
+        self.drop(indices["docs"], QDragMoveEvent)
+        self.drop(indices["docs"])
+        self.assertEqual(picture(), plain)
+
+    def test_mark_is_seen_on_a_selected_folder(self):
+        indices = self.show_folders()
+        self.view.setCurrentIndex(indices["photos"])
+        self.drop(indices["photos"], QDragMoveEvent)
+        row = self.view.marked_row().toRect()
+        picture = self.view.viewport().grab().toImage()
+        ring = self.view.palette().color(QPalette.ColorRole.HighlightedText)
+        # Not on the text: the ring crosses the empty end of the row.
+        colors = {
+            picture.pixelColor(row.right() - 20, y).name()
+            for y in range(row.top(), row.bottom() + 1)
+        }
+        self.assertIn(ring.name(), colors)
+        (row,) = self.view.selectionModel().selectedRows()
+        self.assertEqual(row, indices["photos"])
+
+    def test_no_mark_while_busy_or_after_a_new_list(self):
+        indices = self.show_folders()
+        label = widget(self.page, QLabel, "selectionLabel")
+        self.drop(indices["docs"], QDragMoveEvent)
+        self.page.set_busy(True)
+        self.assertTrue(self.view.marked_row().isEmpty())
+        self.drop(indices["docs"], QDragMoveEvent)
+        self.assertTrue(self.view.marked_row().isEmpty())
+        self.assertEqual(label.text(), "")
+        self.page.set_busy(False)
+        self.drop(indices["docs"], QDragMoveEvent)
+        self.assertFalse(self.view.marked_row().isEmpty())
+        indices = self.show_folders()
+        self.assertTrue(self.view.marked_row().isEmpty())
+        self.drop(indices["docs"], QDragMoveEvent)
+        self.assertFalse(self.view.marked_row().isEmpty())
 
     def test_hidden_empty_folders_count(self):
         self.page.set_files(self.sample(), ["docs/new"])
