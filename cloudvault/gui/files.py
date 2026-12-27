@@ -57,6 +57,7 @@ class FilesPage(QWidget):
     refresh_wanted = Signal()
     lock_wanted = Signal()
     warnings_wanted = Signal()
+    code_wanted = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         """Create the files screen."""
@@ -82,6 +83,10 @@ class FilesPage(QWidget):
             "Refresh", "refreshButton", "view-refresh"
         )
         top.addWidget(self._refresh_button)
+        self._code_button = button(
+            "Recovery code…", "codeButton", "dialog-password"
+        )
+        top.addWidget(self._code_button)
         self._lock_button = button("Lock", "lockButton", "object-locked")
         top.addWidget(self._lock_button)
 
@@ -183,6 +188,7 @@ class FilesPage(QWidget):
             self.refresh_wanted.emit
         )
         self._lock_button.clicked.connect(self.lock_wanted.emit)
+        self._code_button.clicked.connect(self.code_wanted.emit)
         self._upload_button.clicked.connect(self.upload_wanted.emit)
         self._warnings_button.clicked.connect(
             self.warnings_wanted.emit
@@ -311,6 +317,7 @@ class FilesPage(QWidget):
         busy = self._busy
         self._search_edit.setEnabled(not busy)
         self._refresh_button.setEnabled(not busy)
+        self._code_button.setEnabled(not busy)
         self._lock_button.setEnabled(not busy)
         self._upload_button.setEnabled(not busy)
         self._restore_button.setEnabled(

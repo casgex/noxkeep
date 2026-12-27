@@ -317,6 +317,9 @@ class FilesPageTests(unittest.TestCase):
         self.assertFalse(
             widget(self.page, QPushButton, "uploadButton").isEnabled()
         )
+        self.assertFalse(
+            widget(self.page, QPushButton, "codeButton").isEnabled()
+        )
         self.page.set_busy(False)
         self.assertTrue(
             widget(self.page, QLineEdit, "searchEdit").isEnabled()

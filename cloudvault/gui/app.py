@@ -2,6 +2,7 @@
 
 import argparse
 import gc
+import hmac
 import os
 import resource
 import signal
@@ -37,11 +38,19 @@ from cloudvault.errors import (
     AccessEndedError,
     CancelledError,
     UnsafePathError,
+    VaultError,
 )
+from cloudvault.gui.clipboard import CopyState, SecretClipboard
 from cloudvault.gui.connect import ConnectPage
 from cloudvault.gui.files import FilesPage
 from cloudvault.gui.menu import MenuError, add_entry, remove_entry
-from cloudvault.gui.start import CodePage, SetupPage, StartPage, UnlockPage
+from cloudvault.gui.start import (
+    CodePage,
+    RevealPage,
+    SetupPage,
+    StartPage,
+    UnlockPage,
+)
 from cloudvault.gui.task import Task, rclone_targets
 from cloudvault.gui.text import count, describe_error, format_size, summary
 from cloudvault.gui.transfer import (
@@ -51,7 +60,7 @@ from cloudvault.gui.transfer import (
     UploadPage,
 )
 from cloudvault.index import IndexEntry
-from cloudvault.keys import to_recovery_code
+from cloudvault.keys import load_key_file, to_recovery_code
 from cloudvault.vault import (
     Report,
     Vault,
@@ -220,6 +229,8 @@ class MainWindow(QMainWindow):
         self._sign_in: SignIn | None = None
         # Whether to lock as soon as the sign-in has ended.
         self._lock_next = False
+        self._clipboard = SecretClipboard(self)
+        self._clipboard.changed.connect(self._copy_changed)
         self._stack = QStackedWidget()
         self.setCentralWidget(self._stack)
         self._progress_timer = QTimer(self)
@@ -363,6 +374,7 @@ class MainWindow(QMainWindow):
             page.restore_wanted.connect(self.show_restore)
             page.refresh_wanted.connect(self.refresh)
             page.lock_wanted.connect(self.lock)
+            page.code_wanted.connect(self.show_reveal)
             page.warnings_wanted.connect(self.show_warnings)
             self._files = page
         self._show(self._files)
@@ -644,6 +656,7 @@ class MainWindow(QMainWindow):
         """Show the recovery code until the user has confirmed it."""
         page = CodePage(code)
         page.confirmed.connect(self._code_confirmed)
+        page.copy_wanted.connect(lambda: self._clipboard.copy(code))
         self._show(page)
 
     def _code_confirmed(self) -> None:
@@ -651,6 +664,52 @@ class MainWindow(QMainWindow):
         _clear_marker(self.folder)
         self.show_files()
         self.refresh()
+
+    def _copy_changed(self, state: CopyState) -> None:
+        """Say whether the recovery code is on the clipboard."""
+        if isinstance(self.page, (CodePage, RevealPage)):
+            self.page.show_copied(state)
+
+    def show_reveal(self) -> None:
+        """Show the screen that shows the recovery code again."""
+        if self.task is not None or self.vault is None:
+            return
+        page = RevealPage()
+        page.back_wanted.connect(self.show_files)
+        page.passphrase_given.connect(self.reveal)
+        self._show(page)
+        page.passphrase_edit.setFocus()
+
+    def reveal(self, passphrase: str) -> None:
+        """Show the recovery code if the passphrase is right."""
+        page = self.page
+        vault = self.vault
+        folder = self.folder
+
+        def work(_control: Control) -> None:
+            try:
+                key = load_key_file(folder / "vault.key", passphrase)
+            except OSError as exc:
+                raise VaultError("cannot read the key file") from exc
+            if not hmac.compare_digest(key, vault.master_key):
+                raise VaultError(
+                    "the key file has changed; lock the vault and unlock "
+                    "it again"
+                )
+
+        def done(task: Task) -> None:
+            page.set_busy(False)
+            if task.error is not None:
+                page.show_error(describe_error(task.error))
+                return
+            code = to_recovery_code(vault.master_key)
+            page.copy_wanted.connect(lambda: self._clipboard.copy(code))
+            page.show_code(code)
+            if self._clipboard.state is not CopyState.GONE:
+                page.show_copied(self._clipboard.state)  # The last copy.
+
+        page.set_busy(True)
+        self._start("", work, done)
 
     def refresh(self) -> None:
         """Read the list of files from the cloud."""
@@ -881,13 +940,14 @@ class MainWindow(QMainWindow):
         elif isinstance(self.page, CodePage):
             event.ignore()
             again = _has_marker(self.folder)
+            if again:
+                text = "It is shown again when you unlock the vault."
+            elif os.path.lexists(self.folder / "vault.key"):
+                text = "You can see it later with \"Recovery code…\"."
+            else:
+                text = "It will not be shown again!"
             self._ask(
-                "You have not confirmed the recovery code yet. "
-                + (
-                    "It is shown again when you unlock the vault."
-                    if again
-                    else "It will not be shown again!"
-                ),
+                f"You have not confirmed the recovery code yet. {text}",
                 "Close",
                 self.quit,
             )
@@ -947,6 +1007,7 @@ class MainWindow(QMainWindow):
 
     def _forget(self) -> None:
         """Drop the key and the names."""
+        self._clipboard.clear()
         self.vault = None
         self.entries = None
         self._warnings = []

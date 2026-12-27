@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from cloudvault.gui.clipboard import CopyState
 from cloudvault.keys import (
     WORD_COUNT,
     read_words,
@@ -502,18 +503,30 @@ class SetupPage(QWidget):
         self._refresh()
 
 
-class CodePage(QWidget):
-    """Show the recovery code once, then check two words."""
+CODE_INFO_TEXT = (
+    "Write these 25 words on paper, in this order. Whoever has them can "
+    "open your vault."
+)
+COPY_HINT = "Only for your password manager, not for emails or chats."
+COPY_NOTES = {
+    CopyState.COPIED: (
+        "Copied for one minute. Paste it into your password manager now."
+    ),
+    CopyState.GONE: "No longer on the clipboard.",
+    CopyState.MAYBE: "Another program may still have the words.",
+}
 
-    confirmed = Signal()
 
-    def __init__(self, code: str, parent=None) -> None:
-        """Create the code screen for ``code``."""
+class CodeView(QWidget):
+    """Show the 25 words of a recovery code and a copy button."""
+
+    copy_wanted = Signal()
+
+    def __init__(self, parent=None) -> None:
+        """Create the code view."""
         super().__init__(parent)
-        self._words = code.split()
-        self.asked: tuple[int, int] = ()
-        layout = narrow_column(self, 640)
-        layout.addWidget(title_label("Write down your recovery code"))
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
         self.code_label = plain_label("", "codeLabel")
         font = QFontDatabase.systemFont(
             QFontDatabase.SystemFont.FixedFont
@@ -524,19 +537,49 @@ class CodePage(QWidget):
         self.code_label.setTextInteractionFlags(
             Qt.TextInteractionFlag.NoTextInteraction
         )
-        self._show_code()
         layout.addWidget(self.code_label)
-        self.info_label = plain_label(
-            "Write the 25 words on paper, in this order, and "
-            "keep the paper in a safe place. They open everything, "
-            "even without the passphrase. If you lose both, "
-            "your files are lost.",
-            "infoLabel",
-        )
+        row = QHBoxLayout()
+        self.copy_button = button("Copy", "copyButton", "edit-copy")
+        self.copy_note = plain_label(COPY_HINT, "copyNote")
+        row.addWidget(self.copy_button)
+        row.addWidget(self.copy_note, 1)
+        layout.addLayout(row)
+        self.copy_button.clicked.connect(self.copy_wanted.emit)
+
+    def show_code(self, code: str) -> None:
+        """Show the words, five per line."""
+        self.code_label.setText("\n".join(recovery_lines(code)))
+
+    def forget(self) -> None:
+        """Empty the code."""
+        self.code_label.setText("")
+
+    def show_copied(self, state: CopyState) -> None:
+        """Say whether the code is on the clipboard."""
+        self.copy_note.setText(COPY_NOTES[state])
+
+
+class CodePage(QWidget):
+    """Show the recovery code once, then check two words."""
+
+    confirmed = Signal()
+    copy_wanted = Signal()
+
+    def __init__(self, code: str, parent=None) -> None:
+        """Create the code screen for ``code``."""
+        super().__init__(parent)
+        self._words = code.split()
+        self.asked: tuple[int, int] = ()
+        layout = narrow_column(self, 640)
+        layout.addWidget(title_label("Save your recovery code"))
+        self.code_view = CodeView()
+        self.code_label = self.code_view.code_label
+        self.code_view.show_code(code)
+        self.code_view.copy_wanted.connect(self.copy_wanted.emit)
+        layout.addWidget(self.code_view)
+        self.info_label = plain_label(CODE_INFO_TEXT, "infoLabel")
         layout.addWidget(self.info_label)
-        self.written_button = button(
-            "I have written them down", "writtenButton"
-        )
+        self.written_button = button("I have saved them", "writtenButton")
         layout.addWidget(self.written_button)
         self.error_banner = Banner("error", "errorBanner")
         layout.addWidget(self.error_banner)
@@ -574,16 +617,14 @@ class CodePage(QWidget):
         self.confirm_button.clicked.connect(self._confirm)
         self.again_button.clicked.connect(self._show_step1)
 
-    def _show_code(self) -> None:
-        """Show the words, five per line."""
-        self.code_label.setText(
-            "\n".join(recovery_lines(" ".join(self._words)))
-        )
+    def show_copied(self, state: CopyState) -> None:
+        """Pass the clipboard state on to the view."""
+        self.code_view.show_copied(state)
 
     def _show_step2(self) -> None:
         """Hide the code and ask for two words."""
-        self.code_label.hide()
-        self.code_label.setText("")
+        self.code_view.hide()
+        self.code_view.forget()
         self.info_label.hide()
         self.written_button.hide()
         self.error_banner.show_text("")
@@ -607,8 +648,8 @@ class CodePage(QWidget):
         self._step2.hide()
         self.asked = ()
         self.error_banner.show_text("")
-        self._show_code()
-        self.code_label.show()
+        self.code_view.show_code(" ".join(self._words))
+        self.code_view.show()
         self.info_label.show()
         self.written_button.show()
         self.written_button.setFocus()
@@ -626,6 +667,105 @@ class CodePage(QWidget):
             self.confirmed.emit()
         else:
             self.error_banner.show_text(
-                "This does not match. Look at your paper "
-                "and try again."
+                "This does not match. Look at the words you "
+                "saved and try again."
             )
+
+
+class RevealPage(QWidget):
+    """Show the recovery code after the passphrase was typed again."""
+
+    passphrase_given = Signal(str)
+    back_wanted = Signal()
+    copy_wanted = Signal()
+
+    def __init__(self, parent=None) -> None:
+        """Create the reveal screen."""
+        super().__init__(parent)
+        self._busy = False
+        layout = narrow_column(self, 640)
+        layout.addWidget(title_label("Show your recovery code"))
+        self._ask = QWidget()
+        ask_layout = QVBoxLayout(self._ask)
+        ask_layout.setContentsMargins(0, 0, 0, 0)
+        self.ask_label = plain_label(
+            "Type your passphrase. Make sure nobody sees your screen.",
+            "askLabel",
+        )
+        ask_layout.addWidget(self.ask_label)
+        self.passphrase_edit = QLineEdit()
+        self.passphrase_edit.setObjectName("passphraseEdit")
+        self.passphrase_edit.setEchoMode(
+            QLineEdit.EchoMode.Password
+        )
+        self.passphrase_edit.setPlaceholderText("Passphrase")
+        ask_layout.addWidget(self.passphrase_edit)
+        self.error_banner = Banner("error", "errorBanner")
+        ask_layout.addWidget(self.error_banner)
+        row = QHBoxLayout()
+        self.back_button = button("Back", "backButton")
+        self.show_button = button("Show", "showButton")
+        self.show_button.setDefault(True)
+        row.addWidget(self.back_button)
+        row.addWidget(self.show_button)
+        ask_layout.addLayout(row)
+        layout.addWidget(self._ask)
+        self._shown = QWidget()
+        shown_layout = QVBoxLayout(self._shown)
+        shown_layout.setContentsMargins(0, 0, 0, 0)
+        self.code_view = CodeView()
+        self.code_view.copy_wanted.connect(self.copy_wanted.emit)
+        shown_layout.addWidget(self.code_view)
+        self.info_label = plain_label(CODE_INFO_TEXT, "infoLabel")
+        shown_layout.addWidget(self.info_label)
+        self.done_button = button("Done", "doneButton")
+        shown_layout.addWidget(self.done_button)
+        layout.addWidget(self._shown)
+        self._shown.hide()
+        self.passphrase_edit.textChanged.connect(self._refresh)
+        self.passphrase_edit.returnPressed.connect(
+            self.show_button.click
+        )
+        self.show_button.clicked.connect(self._show)
+        self.back_button.clicked.connect(self.back_wanted.emit)
+        self.done_button.clicked.connect(self.back_wanted.emit)
+        self._refresh()
+
+    def _refresh(self) -> None:
+        """Enable the show button only with text and not busy."""
+        self.passphrase_edit.setEnabled(not self._busy)
+        self.back_button.setEnabled(not self._busy)
+        self.show_button.setEnabled(
+            not self._busy and bool(self.passphrase_edit.text())
+        )
+
+    def _show(self) -> None:
+        """Send the passphrase and clear the field at once."""
+        text = self.passphrase_edit.text()
+        if not text or self._busy:
+            return
+        self.error_banner.show_text("")
+        self.passphrase_given.emit(text)
+        self.passphrase_edit.setText("")
+
+    def set_busy(self, busy: bool) -> None:
+        """Disable the ask inputs and buttons while busy."""
+        self._busy = busy
+        self._refresh()
+
+    def show_error(self, text: str) -> None:
+        """Show an error, clear the passphrase and focus it."""
+        self.error_banner.show_text(text)
+        self.passphrase_edit.setText("")
+        self.passphrase_edit.setFocus()
+
+    def show_code(self, code: str) -> None:
+        """Show the code instead of the passphrase field."""
+        self._ask.hide()
+        self.code_view.show_code(code)
+        self._shown.show()
+        self.done_button.setFocus()
+
+    def show_copied(self, state: CopyState) -> None:
+        """Pass the clipboard state on to the view."""
+        self.code_view.show_copied(state)

@@ -9,9 +9,11 @@ try:
         QApplication,
         QCheckBox,
         QComboBox,
+        QHBoxLayout,
         QLabel,
         QLineEdit,
         QPushButton,
+        QVBoxLayout,
         QWidget,
     )
     from PySide6.QtTest import QTest
@@ -23,14 +25,21 @@ except ImportError as exc:
 import unittest
 from pathlib import Path
 
+from cloudvault.gui.clipboard import CopyState
 from cloudvault.gui.start import (
+    CODE_INFO_TEXT,
+    COPY_HINT,
+    COPY_NOTES,
     CodePage,
+    CodeView,
+    RevealPage,
     SetupPage,
     StartPage,
     UnlockPage,
 )
 
 app = QApplication.instance() or QApplication([])
+COPIED = "Copied for one minute. Paste it into your password manager now."
 
 
 def widget(page, cls, name):
@@ -568,18 +577,40 @@ class CodePageTests(unittest.TestCase):
         self.assertFalse(label.isHidden())
 
     def test_info_label_mentions_25_words_in_order(self):
-        text = widget(self.page, QLabel, "infoLabel").text()
-        self.assertIn("25 words", text)
-        self.assertIn("in this order", text)
+        self.assertEqual(
+            widget(self.page, QLabel, "infoLabel").text(),
+            CODE_INFO_TEXT,
+        )
+
+    def test_title_and_written_button_text(self):
+        self.assertEqual(
+            widget(self.page, QLabel, "titleLabel").text(),
+            "Save your recovery code",
+        )
+        self.assertEqual(
+            widget(self.page, QPushButton, "writtenButton").text(),
+            "I have saved them",
+        )
+
+    def test_code_label_is_the_views_label(self):
+        self.assertIs(self.page.code_label, self.page.code_view.code_label)
+        self.assertIsInstance(self.page.code_view, CodeView)
+
+    def test_info_label_stays_below_the_view(self):
+        self.assertGreater(
+            widget(self.page, QLabel, "infoLabel").y(),
+            self.page.code_view.y(),
+        )
 
     def test_written_hides_words_and_asks_two_words(self):
         asked = self.go_step2()
         label = widget(self.page, QLabel, "codeLabel")
         self.assertEqual(label.text(), "")
-        self.assertTrue(label.isHidden())
+        self.assertFalse(label.isVisible())
+        self.assertTrue(self.page.code_view.isHidden())
         self.assertEqual(
             widget(self.page, QPushButton, "writtenButton").text(),
-            "I have written them down",
+            "I have saved them",
         )
         self.assertEqual(len(asked), 2)
         self.assertLess(asked[0], asked[1])
@@ -661,8 +692,8 @@ class CodePageTests(unittest.TestCase):
                 self.assertFalse(banner.isHidden())
                 self.assertEqual(
                     banner.text(),
-                    "This does not match. Look at your paper "
-                    "and try again.",
+                    "This does not match. Look at the words you "
+                    "saved and try again.",
                 )
 
     def test_again_shows_words_and_clears_asked(self):
@@ -679,6 +710,257 @@ class CodePageTests(unittest.TestCase):
         asked = self.go_step2()
         self.assertEqual(len(asked), 2)
         self.assertLess(asked[0], asked[1])
+
+    def test_copy_click_forwards_to_page_once(self):
+        got = []
+        self.page.copy_wanted.connect(lambda *a: got.append(a))
+        widget(self.page, QPushButton, "copyButton").click()
+        self.assertEqual(got, [()])
+        self.assertEqual(
+            widget(self.page, QLabel, "codeLabel").text().split(),
+            self.expected_tokens(),
+        )
+
+    def test_show_copied_is_passed_to_the_view(self):
+        self.page.show_copied(CopyState.COPIED)
+        self.assertEqual(
+            widget(self.page, QLabel, "copyNote").text(),
+            COPIED,
+        )
+        self.page.show_copied(CopyState.GONE)
+        self.assertEqual(
+            widget(self.page, QLabel, "copyNote").text(),
+            "No longer on the clipboard.",
+        )
+
+    def test_show_step1_restores_view_after_step2(self):
+        self.go_step2()
+        self.page._show_step1()
+        self.assertFalse(self.page.code_view.isHidden())
+        self.assertEqual(
+            widget(self.page, QLabel, "codeLabel").text().split(),
+            self.expected_tokens(),
+        )
+
+    def test_note_stays_true_while_the_words_are_hidden(self):
+        note = widget(self.page, QLabel, "copyNote")
+        self.page.show_copied(CopyState.COPIED)
+        self.go_step2()
+        widget(self.page, QPushButton, "againButton").click()
+        self.assertEqual(note.text(), COPIED)
+        self.go_step2()
+        self.page.show_copied(CopyState.GONE)
+        widget(self.page, QPushButton, "againButton").click()
+        self.assertEqual(note.text(), "No longer on the clipboard.")
+
+
+class CodeViewTests(unittest.TestCase):
+    CODE = CodePageTests.CODE
+
+    def setUp(self):
+        self.view = CodeView()
+        self.view.show()
+        self.addCleanup(self.view.close)
+
+    def test_layout_order_margins_and_children(self):
+        layout = self.view.layout()
+        self.assertIsInstance(layout, QVBoxLayout)
+        margins = layout.contentsMargins()
+        self.assertEqual(
+            (margins.left(), margins.top(),
+             margins.right(), margins.bottom()),
+            (0, 0, 0, 0),
+        )
+        self.assertIs(layout.itemAt(0).widget(), self.view.code_label)
+        row = layout.itemAt(1).layout()
+        self.assertIsInstance(row, QHBoxLayout)
+        self.assertIs(row.itemAt(0).widget(), self.view.copy_button)
+        self.assertIs(row.itemAt(1).widget(), self.view.copy_note)
+        self.assertEqual(layout.count(), 2)
+        self.assertEqual(self.view.copy_button.text(), "Copy")
+        self.assertEqual(self.view.copy_note.text(), COPY_HINT)
+
+    def test_code_label_properties_and_warning(self):
+        label = self.view.code_label
+        self.assertFalse(label.wordWrap())
+        self.assertEqual(
+            label.textInteractionFlags(),
+            Qt.TextInteractionFlag.NoTextInteraction,
+        )
+        for word in ("password manager", "emails", "chats"):
+            self.assertIn(word, COPY_HINT)
+
+    def test_texts_are_short(self):
+        """Nobody reads a long warning."""
+        self.assertEqual(set(COPY_NOTES), set(CopyState))
+        for text in (CODE_INFO_TEXT, COPY_HINT, *COPY_NOTES.values()):
+            self.assertLess(len(text), 100)
+
+    def test_show_code_and_forget(self):
+        self.assertEqual(self.view.copy_note.text(), COPY_HINT)
+        self.view.show_code(self.CODE)
+        words = self.view.code_label.text()
+        self.assertEqual(len(words.splitlines()), 5)
+        self.assertEqual(words.split()[1::2], self.CODE.split())
+        self.view.forget()
+        self.assertEqual(self.view.code_label.text(), "")
+
+    def test_show_copied_changes_note_both_ways(self):
+        self.view.show_copied(CopyState.COPIED)
+        self.assertEqual(
+            self.view.copy_note.text(),
+            COPIED,
+        )
+        self.view.show_copied(CopyState.GONE)
+        self.assertEqual(
+            self.view.copy_note.text(),
+            "No longer on the clipboard.",
+        )
+
+    def test_copy_click_emits_once_without_changing_display(self):
+        self.view.show_code(self.CODE)
+        shown = self.view.code_label.text()
+        got = []
+        self.view.copy_wanted.connect(lambda *a: got.append(a))
+        self.view.copy_button.click()
+        self.assertEqual(got, [()])
+        self.assertEqual(self.view.code_label.text(), shown)
+        self.assertEqual(self.view.copy_note.text(), COPY_HINT)
+
+
+class RevealPageTests(unittest.TestCase):
+    CODE = CodePageTests.CODE
+    def setUp(self):
+        self.page = RevealPage()
+        self.page.show()
+        self.addCleanup(self.page.close)
+
+    def edit(self):
+        return widget(self.page, QLineEdit, "passphraseEdit")
+
+    def test_ask_structure_and_hidden_shown_part(self):
+        self.assertEqual(
+            widget(self.page, QLabel, "titleLabel").text(),
+            "Show your recovery code",
+        )
+        self.assertEqual(
+            widget(self.page, QLabel, "askLabel").text(),
+            "Type your passphrase. Make sure nobody sees your screen.",
+        )
+        self.assertEqual(
+            self.edit().echoMode(), QLineEdit.EchoMode.Password
+        )
+        self.assertEqual(self.edit().placeholderText(), "Passphrase")
+        self.assertEqual(
+            widget(self.page, QPushButton, "backButton").text(), "Back"
+        )
+        show = widget(self.page, QPushButton, "showButton")
+        self.assertEqual(show.text(), "Show")
+        self.assertTrue(show.isDefault())
+        self.assertFalse(show.isEnabled())
+        self.assertTrue(self.page._shown.isHidden())
+        self.assertFalse(self.page._ask.isHidden())
+        for part in (self.page._ask, self.page._shown):
+            self.assertIsInstance(part.layout(), QVBoxLayout)
+            m = part.layout().contentsMargins()
+            self.assertEqual(
+                (m.left(), m.top(), m.right(), m.bottom()), (0, 0, 0, 0)
+            )
+        self.assertEqual(
+            widget(self.page, QLabel, "infoLabel").text(), CODE_INFO_TEXT
+        )
+        self.assertEqual(
+            widget(self.page, QPushButton, "doneButton").text(), "Done"
+        )
+
+    def test_show_button_enabled_only_with_text_and_not_busy(self):
+        show = widget(self.page, QPushButton, "showButton")
+        self.edit().setText("secret")
+        self.assertTrue(show.isEnabled())
+        self.edit().setText("")
+        self.assertFalse(show.isEnabled())
+        self.edit().setText("secret")
+        self.page.set_busy(True)
+        self.assertFalse(show.isEnabled())
+        self.page.set_busy(False)
+        self.assertTrue(show.isEnabled())
+
+    def test_show_emits_clears_field_and_hides_banner(self):
+        banner = widget(self.page, QWidget, "errorBanner")
+        self.page.show_error("Wrong passphrase.")
+        got = []
+        self.page.passphrase_given.connect(lambda *a: got.append(a))
+        self.edit().setText("secret")
+        widget(self.page, QPushButton, "showButton").click()
+        self.assertEqual(got, [("secret",)])
+        self.assertEqual(self.edit().text(), "")
+        self.assertTrue(banner.isHidden())
+
+    def test_enter_in_field_clicks_show(self):
+        got = []
+        self.page.passphrase_given.connect(got.append)
+        self.edit().setText("secret")
+        self.edit().setFocus()
+        QTest.keyClick(self.edit(), Qt.Key.Key_Return)
+        self.assertEqual(got, ["secret"])
+        self.assertEqual(self.edit().text(), "")
+
+    def test_back_and_done_emit_back_wanted(self):
+        got = []
+        self.page.back_wanted.connect(lambda *a: got.append(a))
+        widget(self.page, QPushButton, "backButton").click()
+        self.page.show_code(self.CODE)
+        widget(self.page, QPushButton, "doneButton").click()
+        self.assertEqual(got, [(), ()])
+
+    def test_busy_disables_ask_inputs(self):
+        self.edit().setText("secret")
+        self.page.set_busy(True)
+        self.assertFalse(self.edit().isEnabled())
+        self.assertFalse(
+            widget(self.page, QPushButton, "showButton").isEnabled()
+        )
+        self.assertFalse(
+            widget(self.page, QPushButton, "backButton").isEnabled()
+        )
+        self.page.set_busy(False)
+        self.assertTrue(self.edit().isEnabled())
+        self.assertTrue(
+            widget(self.page, QPushButton, "backButton").isEnabled()
+        )
+
+    def test_show_error_sets_banner_clears_and_focuses(self):
+        self.edit().setText("secret")
+        self.page.show_error("Wrong passphrase.")
+        banner = widget(self.page, QWidget, "errorBanner")
+        self.assertEqual(banner.text(), "Wrong passphrase.")
+        self.assertFalse(banner.isHidden())
+        self.assertEqual(self.edit().text(), "")
+        self.assertIs(self.page.focusWidget(), self.edit())
+
+    def test_show_code_switches_parts_and_focuses_done(self):
+        self.page.show_code(self.CODE)
+        self.assertTrue(self.page._ask.isHidden())
+        self.assertFalse(self.page._shown.isHidden())
+        self.assertEqual(
+            self.page.code_view.code_label.text().split()[-1], "fashion"
+        )
+        self.assertEqual(
+            self.page.focusWidget(),
+            widget(self.page, QPushButton, "doneButton"),
+        )
+
+    def test_show_copied_is_passed_to_the_view(self):
+        self.page.show_copied(CopyState.COPIED)
+        self.assertEqual(
+            widget(self.page, QLabel, "copyNote").text(),
+            COPIED,
+        )
+        self.page.show_copied(CopyState.GONE)
+        self.assertEqual(
+            widget(self.page, QLabel, "copyNote").text(),
+            "No longer on the clipboard.",
+        )
 
 
 if __name__ == "__main__":

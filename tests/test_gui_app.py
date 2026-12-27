@@ -44,7 +44,13 @@ from cloudvault.errors import AccessEndedError, RemoteError
 from cloudvault.gui.app import MainWindow
 from cloudvault.gui.connect import ConnectPage
 from cloudvault.gui.files import FilesPage
-from cloudvault.gui.start import CodePage, SetupPage, StartPage, UnlockPage
+from cloudvault.gui.start import (
+    CodePage,
+    RevealPage,
+    SetupPage,
+    StartPage,
+    UnlockPage,
+)
 from cloudvault.gui.task import Task, rclone_targets
 from cloudvault.gui.transfer import (
     ProgressPage,
@@ -52,7 +58,7 @@ from cloudvault.gui.transfer import (
     ResultPage,
     UploadPage,
 )
-from cloudvault.keys import to_recovery_code
+from cloudvault.keys import create_key_file, to_recovery_code
 from cloudvault.remote import Remote
 from cloudvault.vault import create_vault, open_vault, recover_vault
 
@@ -294,6 +300,155 @@ class Setup(WindowTestCase):
         self.wait(lambda: window._targets is None)
         self.assertEqual(window.page.target_box.count(), 2)
         self.assertEqual(window.page.target_box.currentText(), "")
+
+
+class Reveal(WindowTestCase):
+    """Copying the recovery code and showing it again."""
+
+    def setUp(self):
+        super().setUp()
+        self.board = QApplication.clipboard()
+        self.board.setText("before")
+
+    def ask(self, window, passphrase):
+        """Ask for the code with ``passphrase`` and wait for the answer."""
+        self.press(window, "codeButton")
+        page = self.wait_page(window, RevealPage)
+        self.type_in(window, "passphraseEdit", passphrase)
+        self.press(window, "showButton")
+        self.assertFalse(page.passphrase_edit.isEnabled())
+        self.assertEqual(page.passphrase_edit.text(), "")
+        self.wait(lambda: window.task is None)
+        self.assertIs(window.page, page)
+        return page
+
+    def test_show_and_copy(self):
+        window = self.unlocked()
+        code = to_recovery_code(window.vault.master_key)
+        page = self.ask(window, self.passphrase)
+        self.assertEqual(
+            self.text(window, "codeLabel").split()[1::2], code.split()
+        )
+        self.assertTrue(page.done_button.isVisible())
+        self.assertFalse(page.passphrase_edit.isVisible())
+        self.assertEqual(self.board.text(), "before")
+        self.press(window, "copyButton")
+        self.assertEqual(self.board.text(), code)
+        self.assertIn("Copied for one minute", self.text(window, "copyNote"))
+        self.board.setText("other")
+        self.wait(
+            lambda: "No longer" in self.text(window, "copyNote")
+        )
+        self.press(window, "copyButton")
+        self.press(window, "doneButton")
+        self.assertIsInstance(window.page, FilesPage)
+        # There is still time to paste it, and the page says so.
+        self.assertEqual(self.board.text(), code)
+        self.ask(window, self.passphrase)
+        self.assertIn("Copied for", self.text(window, "copyNote"))
+        window._clipboard.clear()
+        self.assertIn("No longer", self.text(window, "copyNote"))
+        self.press(window, "doneButton")
+        self.ask(window, self.passphrase)
+        self.assertIn("Only for", self.text(window, "copyNote"))
+        self.press(window, "copyButton")
+        with patch("sys.excepthook") as problem:
+            window.lock()
+        problem.assert_not_called()
+        self.assertEqual(self.board.text(), "")
+        self.assertEqual(window._clipboard._keep_for, 60)
+
+    def test_wrong_passphrase(self):
+        window = self.unlocked()
+        page = self.ask(window, "wrong passphrase")
+        self.assertIn("rong passphrase", page.error_banner.text())
+        self.assertEqual(self.text(window, "codeLabel"), "")
+        self.assertFalse(page.code_view.isVisible())
+        self.press(window, "backButton")
+        self.assertIsInstance(window.page, FilesPage)
+        self.assertIsNotNone(window.vault)
+
+    def test_other_key_file(self):
+        """Its passphrase must not show the code of the open vault."""
+        window = self.unlocked()
+        path = self.vault_dir / "vault.key"
+        path.unlink()
+        create_key_file(path, "another passphrase", params=FAST_PARAMS)
+        page = self.ask(window, "another passphrase")
+        self.assertIn("The key file has changed", page.error_banner.text())
+        self.assertEqual(self.text(window, "codeLabel"), "")
+
+    def test_missing_key_file(self):
+        window = self.unlocked()
+        (self.vault_dir / "vault.key").unlink()
+        page = self.ask(window, self.passphrase)
+        self.assertEqual(page.error_banner.text(), "Cannot read the key file")
+        self.assertEqual(self.text(window, "codeLabel"), "")
+
+    def test_new_vault(self):
+        window = self.window()
+        window.show_setup(False)
+        self.fill_setup(window)
+        self.press(window, "okButton")
+        self.wait_page(window, CodePage)
+        self.press(window, "copyButton")
+        copied = self.board.text()
+        self.assertIn("Copied", self.text(window, "copyNote"))
+        self.assertEqual(self.confirm_code(window), copied)
+        self.wait_page(window, FilesPage)
+        self.assertEqual(self.board.text(), copied)
+        self.wait(lambda: window.task is None)
+        window.close()
+        self.assertEqual(self.board.text(), "")
+
+    def test_closing_without_the_marker_says_where_the_code_is(self):
+        window = self.window()
+        window.show_setup(False)
+        self.fill_setup(window)
+        self.press(window, "okButton")
+        self.wait_page(window, CodePage)
+        (self.vault_dir / MARKER).unlink()
+        window.close()
+        box = self.questions(window)[0]
+        self.assertIn("Recovery code…", box.text())
+        box.defaultButton().click()
+        key = self.vault_dir / "vault.key"
+        away = key.rename(self.root / "away")
+        window.close()
+        box = self.questions(window)[-1]
+        self.assertIn("It will not be shown again!", box.text())
+        away.rename(key)
+        box.buttons()[0].click()
+        self.wait(lambda: not window.isVisible(), 2)
+        window = self.unlocked()
+        self.ask(window, self.passphrase)
+        self.assertTrue(self.text(window, "codeLabel"))
+
+    def test_what_was_copied_after_it_stays_when_closing(self):
+        window = self.unlocked()
+        self.ask(window, self.passphrase)
+        self.press(window, "copyButton")
+        self.board.setText("other")
+        window.close()
+        self.assertEqual(self.board.text(), "other")
+
+    def test_locks_with_the_code_on_the_screen(self):
+        window = self.unlocked(lock_after=1)
+        self.ask(window, self.passphrase)
+        self.press(window, "copyButton")
+        self.wait(lambda: isinstance(window.page, UnlockPage))
+        self.assertIsNone(window.vault)
+        self.assertEqual(self.board.text(), "")
+        APP.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        self.assertIsNone(window.findChild(RevealPage))
+
+    def test_not_during_a_task(self):
+        window = self.unlocked()
+        window.refresh()
+        page = window.page
+        window.show_reveal()
+        self.assertIs(window.page, page)
+        self.wait(lambda: window.task is None)
 
 
 class Transfers(WindowTestCase):
