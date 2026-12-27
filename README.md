@@ -74,6 +74,14 @@ It uses the same vault as the commands, `~/.local/share/cloudvault`. `--vault FO
 - After making a vault, write the recovery code on paper. The window asks for two parts of it. If you close the window before that, it shows the code again when you unlock. Make sure nobody sees your screen, also not through screen sharing.
 - The desktop can remember which folders you opened in file dialogs, and names you copy with Ctrl+C stay on the clipboard after locking.
 
+To open it from the start menu, run this once from the project folder:
+
+```sh
+.venv/bin/python -s -m cloudvault.gui --add-to-menu
+```
+
+It appears as CloudVault, in KDE under Utilities. With `--vault FOLDER` the entry opens that vault. The entry belongs to this project folder: run the command again after you move the folder. `--remove-from-menu` takes the entry out again; the vault stays as it is. Do this before you delete the project folder or PySide6.
+
 Tested with PySide6 6.11 on Fedora with KDE.
 
 ## Commands

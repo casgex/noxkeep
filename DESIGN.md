@@ -245,6 +245,8 @@ Threads: the thread of a task is not a daemon. Closing during a task asks first,
 
 Accounts are suggested with `rclone listremotes`, which only gives their names. A place without a colon must be a full path, because rclone would silently use a folder below the current one.
 
+Start menu: `--add-to-menu` writes one file, `applications/cloudvault.desktop` in the data folder of the user. The icon stays in the project folder. `python -m` searches the current folder first, so the entry starts in the project folder, and with `-s`, which leaves out packages in `~/.local`. Paths with characters that have a meaning in such a file are refused, not escaped, because desktops read them differently. The line `X-CloudVault-Entry=true` marks the file; a file without it is neither replaced nor removed. The entry has no secrets, but it does show where the project is, and the vault folder if `--vault` was given. If a package is missing or broken, the start fails with a message on the desktop too (`notify-send`, else `kdialog` or `zenity`), because nobody sees the error output after a click.
+
 ### Limits
 
 - If the program is killed or the desktop session crashes during a restore from the window, a readable temporary file can stay in the destination, as with the commands. A later restore into the same folder removes it once it is more than a day old.

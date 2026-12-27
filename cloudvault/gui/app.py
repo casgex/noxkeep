@@ -28,6 +28,7 @@ from cloudvault._text import escape_text
 from cloudvault.control import Control
 from cloudvault.errors import CancelledError, UnsafePathError
 from cloudvault.gui.files import FilesPage
+from cloudvault.gui.menu import MenuError, add_entry, remove_entry
 from cloudvault.gui.start import CodePage, SetupPage, StartPage, UnlockPage
 from cloudvault.gui.task import Task, rclone_targets
 from cloudvault.gui.text import count, describe_error, format_size, summary
@@ -803,6 +804,22 @@ def _quit_on_signals(window: MainWindow) -> tuple[Any, ...]:
     return read_end, write_end, notifier
 
 
+def _change_menu(add: bool, vault: str | None) -> int:
+    """Add or remove the start menu entry; return the exit code."""
+    try:
+        if add:
+            path = add_entry(Path(vault) if vault else None)
+            print(f"CloudVault is in the start menu: {escape_text(str(path))}")
+        elif remove_entry():
+            print("CloudVault is no longer in the start menu.")
+        else:
+            print("CloudVault was not in the start menu.")
+    except MenuError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     """Show the window; return the exit code."""
     parser = argparse.ArgumentParser(
@@ -814,7 +831,20 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="vault folder (default: ~/.local/share/cloudvault)",
     )
+    menu = parser.add_mutually_exclusive_group()
+    menu.add_argument(
+        "--add-to-menu",
+        action="store_true",
+        help="add CloudVault to the start menu and end",
+    )
+    menu.add_argument(
+        "--remove-from-menu",
+        action="store_true",
+        help="remove CloudVault from the start menu and end",
+    )
     args = parser.parse_args(argv)
+    if args.add_to_menu or args.remove_from_menu:
+        return _change_menu(args.add_to_menu, args.vault)
     folder = Path(args.vault or Path.home() / ".local/share/cloudvault")
     # A crash must not write the key to a file.
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
@@ -822,7 +852,7 @@ def main(argv: list[str] | None = None) -> int:
     app = QApplication(sys.argv[:1])
     app.setApplicationName("CloudVault")
     app.setDesktopFileName("cloudvault")
-    app.setWindowIcon(QIcon.fromTheme("folder-locked"))
+    app.setWindowIcon(QIcon(str(Path(__file__).with_name("cloudvault.svg"))))
     window = MainWindow(folder.absolute())
     keep = _quit_on_signals(window)
     window.show()
