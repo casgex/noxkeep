@@ -11,6 +11,8 @@ import termios
 import threading
 from pathlib import Path
 
+from cloudvault._text import count as _count
+from cloudvault._text import delete_question as _delete_question
 from cloudvault._text import escape_text as _escape_text
 from cloudvault._text import format_time as _format_time
 from cloudvault.errors import VaultError
@@ -21,7 +23,7 @@ from cloudvault.keys import (
     read_words,
     recovery_lines,
 )
-from cloudvault.vault import create_vault, open_vault, recover_vault
+from cloudvault.vault import create_vault, open_vault, recover_vault, select
 
 
 class _SignalStop(BaseException):
@@ -353,6 +355,40 @@ def _run_restore(args: argparse.Namespace) -> int:
     return _print_report(sys.stdout, "restored", report, vault.warnings)
 
 
+def _confirmed(question: str) -> bool:
+    """Ask on the error output; only a clear yes counts."""
+    if sys.stdin is None:
+        return False
+    if sys.stdin.isatty():
+        # What was typed before the question is no answer to it.
+        termios.tcflush(sys.stdin, termios.TCIFLUSH)
+    # Not on stdout, which may go to a file.
+    sys.stderr.write(f"{question} [y/N] ")
+    sys.stderr.flush()
+    return sys.stdin.readline().strip().lower() in ("y", "yes")
+
+
+def _run_delete(args: argparse.Namespace) -> int:
+    """Run the ``delete`` command."""
+    passphrase = getpass.getpass("Passphrase: ")
+    vault = open_vault(_vault_folder(args), passphrase)
+    with _print_warnings_on_error(vault):
+        entries = select(vault.list_files(), args.path)
+        for warning in vault.warnings:
+            _write_line(sys.stderr, f"warning: {_escape_text(warning)}")
+        vault.warnings = []
+        if not _confirmed(_delete_question(entries)):
+            return _report_error("nothing was deleted")
+        report = vault.delete(entries)
+    for path in report.done:
+        _write_line(sys.stdout, f"deleted: {_escape_text(path)}")
+    number = _count(len(report.done), "file", "files")
+    _write_line(sys.stdout, f"{number} deleted")
+    for warning in vault.warnings:
+        _write_line(sys.stderr, f"warning: {_escape_text(warning)}")
+    return 0
+
+
 def _build_parser() -> argparse.ArgumentParser:
     """Build the argument parser for the command line."""
     parser = argparse.ArgumentParser(
@@ -430,6 +466,16 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="replace files that already exist",
     )
+
+    delete_parser = subparsers.add_parser(
+        "delete", help="delete files from the vault for ever"
+    )
+    delete_parser.add_argument(
+        "path",
+        metavar="PATH",
+        nargs="+",
+        help="file or folder in the vault to delete",
+    )
     return parser
 
 
@@ -443,6 +489,8 @@ def _run(args: argparse.Namespace) -> int:
         return _run_list(args)
     if args.command == "restore":
         return _run_restore(args)
+    if args.command == "delete":
+        return _run_delete(args)
     return 2
 
 

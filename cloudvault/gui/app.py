@@ -25,7 +25,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from cloudvault._text import escape_text
+from cloudvault._text import (
+    count,
+    delete_question,
+    escape_text,
+    format_size,
+)
 from cloudvault.accounts import (
     GOOGLE,
     ONEDRIVE,
@@ -52,7 +57,7 @@ from cloudvault.gui.start import (
     UnlockPage,
 )
 from cloudvault.gui.task import Task, rclone_targets
-from cloudvault.gui.text import count, describe_error, format_size, summary
+from cloudvault.gui.text import describe_error, summary
 from cloudvault.gui.transfer import (
     ProgressPage,
     RestorePage,
@@ -67,6 +72,7 @@ from cloudvault.vault import (
     create_vault,
     open_vault,
     recover_vault,
+    select,
 )
 
 LOCK_AFTER_SECONDS = 600
@@ -163,24 +169,6 @@ def _look_at_access(
         return result
 
     return run
-
-
-def _covered(
-    entries: list[IndexEntry], paths: list[str] | None
-) -> list[IndexEntry]:
-    """Return the entries that ``paths`` (files or folders) cover."""
-    if paths is None:
-        return entries
-    wanted = set(paths)
-    result = []
-    for entry in entries:
-        parts = entry.path.split("/")
-        if any(
-            "/".join(parts[:end]) in wanted
-            for end in range(1, len(parts) + 1)
-        ):
-            result.append(entry)
-    return result
 
 
 def _details(report: Report | None, warnings: list[str]) -> list[str]:
@@ -372,6 +360,7 @@ class MainWindow(QMainWindow):
             page.upload_wanted.connect(lambda: self.show_upload([]))
             page.sources_dropped.connect(self.show_upload)
             page.restore_wanted.connect(self.show_restore)
+            page.delete_wanted.connect(self.ask_delete)
             page.refresh_wanted.connect(self.refresh)
             page.lock_wanted.connect(self.lock)
             page.code_wanted.connect(self.show_reveal)
@@ -409,7 +398,7 @@ class MainWindow(QMainWindow):
         """Show the screen to choose where to restore."""
         if self.task is not None or not self.entries:
             return
-        covered = _covered(self.entries, paths)
+        covered = select(self.entries, paths)
         page = RestorePage(
             paths,
             count(len(covered), "file", "files")
@@ -420,6 +409,17 @@ class MainWindow(QMainWindow):
         page.start_wanted.connect(self.restore)
         self._form = page
         self._show(page)
+
+    def ask_delete(self, paths: list[str], hidden: int) -> None:
+        """Ask before deleting; ``hidden`` files are not on the screen."""
+        if self.task is not None or not self.entries:
+            return
+        entries = select(self.entries, paths)
+        self._ask(
+            delete_question(entries, hidden),
+            "Delete",
+            lambda: self.delete(entries),
+        )
 
     def _show_result(
         self,
@@ -764,6 +764,52 @@ class MainWindow(QMainWindow):
             lambda control: vault.restore(
                 folder, path=paths, overwrite=overwrite, control=control
             ),
+            done,
+        )
+
+    def delete(self, entries: list[IndexEntry]) -> None:
+        """Delete files from the vault, after the question."""
+        vault = self.vault
+
+        def done(task: Task) -> None:
+            error = task.error
+            details = _details(None, vault.warnings)
+            # If reading the list fails now, the old one must not stay.
+            self.entries = None
+            self._files.set_unknown()
+            if error is None:
+                number = count(len(task.result.done), "file", "files")
+                self._show_result(
+                    "Deleted", f"{number} deleted", "", details, True
+                )
+            elif isinstance(error, CancelledError):
+                problem = describe_error(error) if error.__cause__ else ""
+                self._show_result(
+                    "Deleting cancelled",
+                    "Nothing in your vault was changed.",
+                    problem,
+                    details,
+                    True,
+                )
+            else:
+
+                def failed() -> None:
+                    self._show_result(
+                        "Deleting failed",
+                        "",
+                        describe_error(error),
+                        details,
+                        True,
+                    )
+
+                if self._offer_renewal(error, self.refresh, failed):
+                    self._outcome = "Deleting failed"
+                else:
+                    failed()
+
+        self._start(
+            "Deleting",
+            lambda control: vault.delete(entries, control=control),
             done,
         )
 

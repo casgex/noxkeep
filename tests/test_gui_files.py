@@ -351,6 +351,119 @@ class FilesPageTests(unittest.TestCase):
                          {"docs", "docs/only.txt"})
 
 
+    def test_delete_button_disabled_without_selection(self):
+        self.page.set_files(self.sample())
+        button = widget(self.page, QPushButton, "deleteButton")
+        self.assertFalse(button.isEnabled())
+        self.assertFalse(button.isDefault())
+        self.assertFalse(button.autoDefault())
+
+    def test_delete_button_enabled_with_selection(self):
+        self.page.set_files(self.sample())
+        indices = by_path(self.view.model())
+        self.view.selectionModel().select(
+            indices["docs"],
+            QItemSelectionModel.Select | QItemSelectionModel.Rows)
+        self.assertTrue(
+            widget(self.page, QPushButton, "deleteButton").isEnabled()
+        )
+
+    def test_delete_button_disabled_while_busy(self):
+        self.page.set_files(self.sample())
+        indices = by_path(self.view.model())
+        self.view.selectionModel().select(
+            indices["docs"],
+            QItemSelectionModel.Select | QItemSelectionModel.Rows)
+        self.page.set_busy(True)
+        self.assertFalse(
+            widget(self.page, QPushButton, "deleteButton").isEnabled()
+        )
+
+    def test_delete_folder_sends_path_once_with_no_hidden(self):
+        self.page.set_files(self.sample())
+        indices = by_path(self.view.model())
+        self.view.selectionModel().select(
+            indices["docs"],
+            QItemSelectionModel.Select | QItemSelectionModel.Rows)
+        got = []
+        self.page.delete_wanted.connect(lambda *a: got.append(a))
+        widget(self.page, QPushButton, "deleteButton").click()
+        self.assertEqual(got, [(["docs"], 0)])
+
+    def test_delete_folder_counts_hidden_files(self):
+        self.page.set_files(self.sample())
+        widget(self.page, QLineEdit, "searchEdit").setText("docs/a")
+        QTest.qWait(300)
+        indices = by_path(self.view.model())
+        self.view.selectionModel().select(
+            indices["docs"],
+            QItemSelectionModel.Select | QItemSelectionModel.Rows)
+        got = []
+        self.page.delete_wanted.connect(lambda *a: got.append(a))
+        widget(self.page, QPushButton, "deleteButton").click()
+        self.assertEqual(got, [(["docs"], 1)])
+
+    def test_delete_pending_search_applies_first(self):
+        self.page.set_files(self.sample())
+        indices = by_path(self.view.model())
+        self.view.selectionModel().select(
+            indices["docs"],
+            QItemSelectionModel.Select | QItemSelectionModel.Rows)
+        widget(self.page, QLineEdit, "searchEdit").setText("docs/a")
+        got = []
+        self.page.delete_wanted.connect(lambda *a: got.append(a))
+        widget(self.page, QPushButton, "deleteButton").click()
+        self.assertEqual(got, [(["docs"], 1)])
+
+    def test_delete_folder_ignores_similar_names(self):
+        self.page.set_files(
+            [
+                entry("docs/a.txt", 1),
+                entry("docs-old/a.txt", 1),
+                entry("docs.txt", 1),
+            ]
+        )
+        widget(self.page, QLineEdit, "searchEdit").setText("docs/a")
+        QTest.qWait(300)
+        indices = by_path(self.view.model())
+        self.view.selectionModel().select(
+            indices["docs"],
+            QItemSelectionModel.Select | QItemSelectionModel.Rows)
+        got = []
+        self.page.delete_wanted.connect(lambda *a: got.append(a))
+        widget(self.page, QPushButton, "deleteButton").click()
+        self.assertEqual(got, [(["docs"], 0)])
+
+    def test_delete_folder_and_inner_file_sent_once(self):
+        self.page.set_files(self.sample())
+        indices = by_path(self.view.model())
+        for path in ("docs", "docs/a.txt"):
+            self.view.selectionModel().select(
+                indices[path],
+                QItemSelectionModel.Select | QItemSelectionModel.Rows)
+        got = []
+        self.page.delete_wanted.connect(lambda *a: got.append(a))
+        widget(self.page, QPushButton, "deleteButton").click()
+        self.assertEqual(got, [(["docs"], 0)])
+
+    def test_delete_with_a_very_deep_folder(self):
+        self.page.set_files([entry("/".join(["a"] * 2040), 1)])
+        self.view.selectionModel().select(
+            self.view.model().index(0, 0),
+            QItemSelectionModel.Select | QItemSelectionModel.Rows)
+        got = []
+        self.page.delete_wanted.connect(lambda *a: got.append(a))
+        widget(self.page, QPushButton, "deleteButton").click()
+        self.assertEqual(got, [(["a"], 0)])
+
+    def test_delete_without_selection_sends_nothing(self):
+        self.page.set_files(self.sample())
+        got = []
+        self.page.delete_wanted.connect(lambda *a: got.append(a))
+        widget(self.page, QPushButton, "deleteButton").click()
+        self.assertEqual(got, [])
+
+
 class LongNameTests(unittest.TestCase):
     def test_long_names_do_not_widen_the_window(self):
         page = FilesPage()

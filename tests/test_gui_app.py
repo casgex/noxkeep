@@ -20,7 +20,13 @@ from unittest.mock import Mock, patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 try:
-    from PySide6.QtCore import QEvent, QPoint, Qt
+    from PySide6.QtCore import (
+        QEvent,
+        QItemSelectionModel,
+        QModelIndex,
+        QPoint,
+        Qt,
+    )
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import (
         QApplication,
@@ -58,6 +64,7 @@ from cloudvault.gui.transfer import (
     ResultPage,
     UploadPage,
 )
+from cloudvault.index import IndexEntry
 from cloudvault.keys import create_key_file, to_recovery_code
 from cloudvault.remote import Remote
 from cloudvault.vault import create_vault, open_vault, recover_vault
@@ -607,6 +614,131 @@ class Transfers(WindowTestCase):
         self.assertEqual(self.text(window, "errorBannerText"), "")
 
 
+class Deleting(WindowTestCase):
+    """Deleting files through the button and the question."""
+
+    def setUp(self):
+        super().setUp()
+        self.create()
+        self.open_it().upload(self.make_tree(
+            self.root / "from" / "docs",
+            {"a": b"a", "s/b": b"bb", "s/c": b"ccc"},
+        ))
+        self.start = self.cloud_snapshot()
+
+    def ask(self, window, path="docs/s"):
+        """Select ``path`` and press "Delete…"; return the question."""
+        view = window.page.findChild(QTreeView, "filesView")
+        view.expandAll()
+        model = view.model()
+        index = QModelIndex()
+        for name in path.split("/"):
+            (index,) = [
+                model.index(row, 0, index)
+                for row in range(model.rowCount(index))
+                if model.index(row, 0, index).data() == name
+            ]
+        view.selectionModel().select(
+            index,
+            QItemSelectionModel.SelectionFlag.ClearAndSelect
+            | QItemSelectionModel.SelectionFlag.Rows,
+        )
+        self.press(window, "deleteButton")
+        (box,) = self.questions(window)
+        return box
+
+    def answer(self, box, text):
+        """Press the button of the question with ``text``."""
+        (button,) = [b for b in box.buttons() if b.text() == text]
+        button.click()
+
+    def test_delete(self):
+        window = self.unlocked()
+        box = self.ask(window)
+        self.assertEqual(
+            box.text(),
+            "Delete 2 files (5 B) from the vault? This cannot be undone. "
+            "The files on your computer stay.",
+        )
+        self.assertEqual(box.defaultButton().text(), "Back")
+        self.answer(box, "Delete")
+        self.wait_page(window, ResultPage)
+        self.assertEqual(self.text(window, "titleLabel"), "Deleted")
+        self.assertEqual(
+            self.text(window, "summaryLabel"), "2 files deleted"
+        )
+        self.press(window, "doneButton")
+        self.wait_page(window, FilesPage)
+        self.wait(lambda: window.task is None)
+        self.assertEqual([e.path for e in window.entries], ["docs/a"])
+        self.assertEqual(
+            (self.root / "from/docs/s/b").read_bytes(), b"bb"
+        )
+
+    def test_enter_and_escape_delete_nothing(self):
+        window = self.unlocked()
+        for key in (Qt.Key.Key_Return, Qt.Key.Key_Escape):
+            box = self.ask(window)
+            QTest.keyClick(box, key)
+            self.wait(lambda: not self.questions(window))
+            self.assertIsNone(window.task)
+            self.assertIsInstance(window.page, FilesPage)
+        self.assertEqual(self.cloud_snapshot(), self.start)
+
+    def test_files_that_a_search_hides(self):
+        window = self.unlocked()
+        self.type_in(window, "searchEdit", "s/b")
+        QTest.qWait(400)
+        box = self.ask(window)
+        self.assertIn("Delete 2 files", box.text())
+        self.assertIn("Your search hides 1 of them.", box.text())
+        self.answer(box, "Back")
+
+    def test_locked_with_an_open_question(self):
+        window = self.unlocked()
+        self.ask(window)
+        window.lock()
+        self.wait(lambda: not self.questions(window))
+        self.assertIsNone(window.task)
+        self.assertEqual(self.cloud_snapshot(), self.start)
+
+    def test_changed_on_another_computer(self):
+        window = self.unlocked()
+        box = self.ask(window)
+        self.write_file(self.root / "from/docs/s/b", b"new")
+        self.open_it().upload(self.root / "from/docs")
+        now = self.cloud_snapshot()
+        self.answer(box, "Delete")
+        self.wait_page(window, ResultPage)
+        self.assertEqual(self.text(window, "titleLabel"), "Deleting failed")
+        self.assertIn("nothing was deleted", self.text(
+            window, "problemBannerText"))
+        self.assertEqual(self.cloud_snapshot(), now)
+        self.assertIsNone(window.entries)
+
+    def test_cancel(self):
+        window = self.unlocked()
+        box = self.ask(window)
+        go_on = threading.Event()
+        self.addCleanup(go_on.set)
+        real = Remote.names
+
+        def names(remote, folder):
+            go_on.wait(10)
+            return real(remote, folder)
+
+        with patch.object(Remote, "names", names):
+            self.answer(box, "Delete")
+            self.press(window, "cancelButton")
+            go_on.set()
+            self.wait_page(window, ResultPage)
+        self.assertEqual(
+            self.text(window, "titleLabel"), "Deleting cancelled"
+        )
+        self.assertIn("Nothing", self.text(window, "summaryLabel"))
+        self.assertEqual(self.cloud_snapshot(), self.start)
+
+
 class PretendSignIn:
     """Stands in for ``SignIn``: the test decides what happens."""
 
@@ -918,6 +1050,17 @@ class Connect(WindowTestCase):
         self.press(window, "renewBackButton")
         self.wait_page(window, ResultPage)
         self.assertIn("Upload failed", self.text(window, "titleLabel"))
+
+    def test_sign_in_again_during_deleting(self):
+        window = self.ended()
+        entry = IndexEntry("a", "0" * 32, 1, 0)
+        window.delete([entry])
+        self.wait_page(window, ConnectPage)
+        self.assertEqual(self.view(window), 5)
+        self.renew(window)
+        self.wait_page(window, FilesPage)
+        self.wait(lambda: window.task is None)
+        self.assertEqual(window.entries, [])
 
     def test_failed_renewal(self):
         window = self.ended()

@@ -4,7 +4,14 @@ import os
 import urllib.parse
 from pathlib import Path
 
-from PySide6.QtCore import QSortFilterProxyModel, QTimer, Qt, QUrl, Signal
+from PySide6.QtCore import (
+    QModelIndex,
+    QSortFilterProxyModel,
+    QTimer,
+    Qt,
+    QUrl,
+    Signal,
+)
 from PySide6.QtGui import (
     QDragEnterEvent,
     QDragMoveEvent,
@@ -23,10 +30,15 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from cloudvault._text import escape_text, format_time
-from cloudvault.gui.text import count, format_size
+from cloudvault._text import (
+    count,
+    escape_text,
+    format_size,
+    format_time,
+)
 from cloudvault.gui.widgets import Banner, button, plain_label
 from cloudvault.index import IndexEntry
+from cloudvault.vault import select
 
 PATH_ROLE = Qt.ItemDataRole.UserRole
 SEARCH_ROLE = Qt.ItemDataRole.UserRole + 1
@@ -54,6 +66,7 @@ class FilesPage(QWidget):
     upload_wanted = Signal()
     sources_dropped = Signal(object)
     restore_wanted = Signal(object)
+    delete_wanted = Signal(object, int)
     refresh_wanted = Signal()
     lock_wanted = Signal()
     warnings_wanted = Signal()
@@ -117,6 +130,10 @@ class FilesPage(QWidget):
 
         self._selection_label = plain_label("", "selectionLabel")
         self._count_label = plain_label("", "countLabel")
+        self._delete_button = button(
+            "Delete…", "deleteButton", "edit-delete"
+        )
+        self._delete_button.setAutoDefault(False)
         self._restore_button = button(
             "Restore selected…", "restoreButton", "edit-download"
         )
@@ -140,6 +157,7 @@ class FilesPage(QWidget):
         layout.addWidget(self._selection_label)
         bottom = QHBoxLayout()
         bottom.addWidget(self._count_label, 1)
+        bottom.addWidget(self._delete_button)
         bottom.addWidget(self._restore_button)
         bottom.addWidget(self._restore_all_button)
         bottom.addWidget(self._upload_button)
@@ -194,6 +212,7 @@ class FilesPage(QWidget):
             self.warnings_wanted.emit
         )
         self._restore_button.clicked.connect(self._on_restore_selected)
+        self._delete_button.clicked.connect(self._on_delete)
         self._restore_all_button.clicked.connect(self._on_restore_all)
         self._files_view.selectionModel().selectionChanged.connect(
             self._on_selection_changed
@@ -323,6 +342,9 @@ class FilesPage(QWidget):
         self._restore_button.setEnabled(
             not busy and self._files_view.selectionModel().hasSelection()
         )
+        self._delete_button.setEnabled(
+            not busy and self._files_view.selectionModel().hasSelection()
+        )
         self._restore_all_button.setEnabled(
             not busy and bool(self._entries)
         )
@@ -367,6 +389,30 @@ class FilesPage(QWidget):
         paths = self._effective_paths()
         if paths:
             self.restore_wanted.emit(paths)
+
+    def _on_delete(self) -> None:
+        """Send the effective selection for deleting."""
+        if self._search_timer.isActive():
+            self._apply_search()
+        paths = self._effective_paths()
+        if paths:
+            self.delete_wanted.emit(paths, self._hidden_files(paths))
+
+    def _hidden_files(self, paths: list[str]) -> int:
+        """Count hidden files at or below ``paths``."""
+        shown: set[str] = set()
+        # Not recursive: folders can be thousands of levels deep.
+        waiting = [QModelIndex()]
+        while waiting:
+            parent = waiting.pop()
+            for row in range(self._proxy.rowCount(parent)):
+                index = self._proxy.index(row, 0, parent)
+                shown.add(self._paths[index.data(PATH_ROLE)])
+                waiting.append(index)
+        return sum(
+            entry.path not in shown
+            for entry in select(self._entries, paths)
+        )
 
     def _on_restore_all(self) -> None:
         """Send ``None`` to restore everything."""

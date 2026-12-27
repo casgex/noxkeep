@@ -19,10 +19,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from cloudvault._text import escape_text
+from cloudvault._text import escape_text, format_size
 from cloudvault.control import Progress
 from cloudvault.gui.files import paths_from_urls
-from cloudvault.gui.text import format_size, step_text
+from cloudvault.gui.text import step_text
 from cloudvault.gui.widgets import (
     CHANGED_FOLDER,
     Banner,

@@ -27,9 +27,23 @@ _STATS_OPTIONS = [
     "--stats-log-level",
     "NOTICE",
 ]
+# The first ones switch off settings of the user (RCLONE_VERBOSE and others)
+# that would stop this call or hide its messages.
+_DELETE_OPTIONS = [
+    "--verbose=0",
+    "--quiet=false",
+    "--log-file=",
+    "--max-delete=-1",
+    "--use-json-log",
+    "--log-level=INFO",
+    "--stats=0",
+]
 _MAX_ERROR_BYTES = 64 * 1024
 _MAX_MESSAGE_LENGTH = 500
 _CLEAN_UP_CALL_SECONDS = 20
+# For many files in one call, without a sign of life. What is left then stays
+# in the cloud, and services slow down who asks for much.
+_DELETE_MANY_SECONDS = 60
 # rclone gives this advice in every message about an access that has ended.
 # The message can also have text of the server, so only a possible name counts.
 _RECONNECT_RE = re.compile(
@@ -242,6 +256,69 @@ class Remote:
         if result.returncode in _NOT_FOUND_CODES:
             return
 
+    def delete_many(
+        self,
+        folder: str,
+        names: list[str],
+        work: Path,
+        on_deleted: Callable[[], None],
+    ) -> None:
+        """Delete ``names`` in ``folder`` with one call of rclone.
+
+        Names that are not there are fine. ``on_deleted`` is called for
+        each deleted file. ``work`` is for the list that rclone reads.
+        """
+        if not names:
+            return
+        if any("\n" in name or "\r" in name or not name for name in names):
+            raise ValueError("invalid name")
+        waiting = set(names)
+
+        def report(line: bytes) -> bool:
+            """Report a deleted file; return whether the line was one."""
+            name = _deleted_name(line)
+            if name not in waiting:
+                return False
+            waiting.remove(name)
+            on_deleted()
+            return True
+
+        fd, list_path = tempfile.mkstemp(prefix="delete-", dir=work)
+        try:
+            try:
+                write_all(fd, "".join(f"{n}\n" for n in names).encode())
+            finally:
+                os.close(fd)
+            command = self._command(
+                "delete",
+                [*_DELETE_OPTIONS, "--files-from-raw", list_path],
+                [self._address(folder)],
+            )
+            if self.control is not None:
+                returncode, errors = _watch(
+                    command,
+                    self.control,
+                    on_output=lambda chunk: None,
+                    on_error_line=report,
+                    clean_up_seconds=_DELETE_MANY_SECONDS,
+                )
+            else:
+                try:
+                    result = subprocess.run(
+                        command,
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                    )
+                except FileNotFoundError as exc:
+                    raise RemoteError("rclone is not installed") from exc
+                output = _ErrorOutput(report)
+                output.feed(result.stderr)
+                returncode, errors = result.returncode, output.rest()
+        finally:
+            os.unlink(list_path)
+        if returncode not in (0, *_NOT_FOUND_CODES):
+            raise self._failure("delete", returncode, errors)
+
     def names(self, folder: str) -> list[str]:
         """Return the sorted names directly in ``folder``."""
         result = self._run("lsf", ["--files-only"], [self._address(folder)])
@@ -406,11 +483,13 @@ def _watch(
     control: Control,
     on_output: Callable[[bytes], None],
     on_error_line: Callable[[bytes], bool] | None = None,
+    clean_up_seconds: float | None = None,
 ) -> tuple[int, bytes]:
     """Run ``command`` so that a cancel is noticed within 0.1 seconds.
 
     ``on_output`` gets the output in pieces. ``on_error_line`` gets each
-    complete line of the error output and returns whether it is used up.
+    complete line of the error output and returns whether it is used up;
+    the time limit of the clean-up begins again then.
     Returns the exit code and the end of the remaining error output.
     After any exception the process no longer runs.
     """
@@ -425,14 +504,25 @@ def _watch(
     except FileNotFoundError as exc:
         raise RemoteError("rclone is not installed") from exc
     started = time.monotonic()
-    errors = _ErrorOutput(on_error_line)
+    if clean_up_seconds is None:
+        clean_up_seconds = _CLEAN_UP_CALL_SECONDS
+
+    def on_line(line: bytes) -> bool:
+        """Pass a line on; one that is used up shows that rclone works."""
+        nonlocal started
+        if on_error_line is None or not on_error_line(line):
+            return False
+        started = time.monotonic()
+        return True
+
+    errors = _ErrorOutput(on_line)
 
     def check() -> None:
         """Stop for a cancel, or if a call of the clean-up hangs."""
         control.check()
         if control.deleting and (
             control.clean_up_skipped
-            or time.monotonic() - started > _CLEAN_UP_CALL_SECONDS
+            or time.monotonic() - started > clean_up_seconds
         ):
             raise RemoteError("rclone took too long")
 
@@ -503,6 +593,18 @@ def _sent_bytes(line: bytes) -> int | None:
     stats = data.get("stats") if isinstance(data, dict) else None
     sent = stats.get("bytes") if isinstance(stats, dict) else None
     return sent if _is_int(sent) else None
+
+
+def _deleted_name(line: bytes) -> str | None:
+    """Return the name from a line about a deleted file, else ``None``."""
+    try:
+        data = json.loads(line)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(data, dict) or data.get("msg") != "Deleted":
+        return None
+    name = data.get("object")
+    return name if isinstance(name, str) else None
 
 
 def _ended(proc: subprocess.Popen, seconds: float) -> bool:

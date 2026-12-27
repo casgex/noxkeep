@@ -14,7 +14,7 @@ CloudVault has had no independent security review. Do not use it as the only cop
 
 ## How it protects files
 
-One master key protects the vault. A new key is made for each file. That file key is locked with a key made from the master key. The key file itself is locked with a passphrase. The passphrase is stretched with Argon2id before it is used. Each encryption also uses fresh random values, so encrypting the same file twice gives different output. The cloud provider can still see the number of files, which stored files are replaced at each upload, and their rounded-up size. A rounded size can still hint at a known file.
+One master key protects the vault. A new key is made for each file. That file key is locked with a key made from the master key. The key file itself is locked with a passphrase. The passphrase is stretched with Argon2id before it is used. Each encryption also uses fresh random values, so encrypting the same file twice gives different output. The cloud provider can still see the number of files, which stored files are replaced or deleted, and their rounded-up size. A rounded size can still hint at a known file.
 
 The vault also keeps an encrypted index of the files stored. The index is encrypted with a separate key made from the master key. With it, CloudVault notices missing, changed and swapped files. It also notices when the cloud holds an older or different version of the vault, or when an upload from another computer does not build on the version this computer last saw.
 
@@ -35,8 +35,8 @@ The vault also keeps an encrypted index of the files stored. The index is encryp
 - Only files on btrfs, ext4, xfs or f2fs can be left out. From other places, such as most USB sticks and network folders, every upload sends all files again.
 - `unchanged` does not mean that the copy in the cloud was opened and checked. Only its presence and size are compared. Use `upload --again` when you doubt the copy in the cloud: it sends all given files again.
 - An upload that breaks off changes nothing in the vault.
-- Files deleted on this computer stay in the vault. There is no way yet to remove a file from the vault.
-- Only one computer at a time may upload.
+- Files deleted on this computer stay in the vault until you [delete](#delete-files) them there too.
+- Only one computer at a time may upload or delete.
 - Links and empty folders are not stored.
 - Do not put the vault folder inside a folder that another program synchronises.
 - If a command says the cloud holds an older or different version of the vault, do not upload again from this folder. Open the vault with `init --recover` in a new vault folder, look at the warnings, and upload missing files again.
@@ -71,8 +71,9 @@ It uses the same vault as the commands, `~/.local/share/cloudvault`. `--vault FO
 - Drag files or folders into the window, or press Upload. Several things are uploaded together, and Cancel undoes all of them.
 - A file or folder with a name that is already at the top of the vault replaces or updates that one, even if it comes from another place. The upload screen shows this before it starts.
 - To restore, select files or folders. A selected folder is restored as a whole, also the files that a search hides. Existing files are only replaced if you tick the box.
-- The window locks after 10 minutes without use, but not during an upload or restore. Lock the screen of your computer too when you leave it.
-- Stop cleaning up, near the end of an upload, only leaves old encrypted files in the cloud. They take space but do no harm.
+- To delete, select files or folders and press Delete…, see [Delete files](#delete-files).
+- The window locks after 10 minutes without use, but not while it works for you. Lock the screen of your computer too when you leave it.
+- Stop cleaning up, near the end of an upload or of deleting, only leaves old encrypted files in the cloud. They take space but do no harm.
 - After making a vault, write the 25 words of the recovery code on paper. The window asks for two of them. If you close the window before that, it shows the code again when you unlock. Make sure nobody sees your screen, also not through screen sharing.
 - "Recovery code…" shows the 25 words again after you type your passphrase, also for vaults made with an older version.
 - "Copy" is meant for a password manager. The window clears the clipboard after one minute, and when it locks or closes. Until then other programs can read the words. The clipboard history of KDE leaves them out; other histories may keep them. If another program copies the words too, they can stay there; then copy something else.
@@ -118,6 +119,24 @@ Each example uses the same `--vault`. A real target looks like `gdrive:backup`. 
 | `list` | Lists the files in the vault. | None. |
 | `restore PATH --to FOLDER` | Restores one file or folder from the vault. | `--to FOLDER` is required. `--overwrite` replaces files that already exist. |
 | `restore --all --to FOLDER` | Restores every file in the vault. | `--all` and `--to FOLDER` are required. `--overwrite` replaces files that already exist. |
+| `delete PATH...` | Deletes files or folders from the vault. Asks first; only `y` or `yes` goes on. | None. |
+
+## Delete files
+
+Select files or folders in the window and press Delete…, or use the command:
+
+```sh
+.venv/bin/python -m cloudvault --vault ~/cloudvault-test/vault delete hello.txt
+```
+
+- Deleting cannot be undone. CloudVault has no trash and no old versions.
+- Files on your computer are not touched. If you upload the same folder again, they are back in the vault.
+- A folder is deleted with everything in it, also the files that a search hides. The question tells you the number.
+- You can cancel until the new list of files is sent. Until then nothing is deleted.
+- If a file was changed from another computer since you read the list, nothing is deleted. Read the list again first.
+- If the connection breaks, the vault stays whole. Encrypted files that belong to nothing may stay in the cloud. They take space but do no harm.
+- Google Drive and OneDrive put deleted files into their own trash, still encrypted. The space is only free when that trash is emptied.
+- The encrypted list from before the change stays in the cloud until the next change. It still has the names of the deleted files, and older lists can be in the trash of the cloud. Only your key opens them.
 
 ## OneDrive
 
@@ -254,10 +273,10 @@ with TemporaryDirectory() as tmp:
 | `cloudvault/errors.py` | Error types used by the other modules. |
 | `cloudvault/keys.py` | Master keys, key files, passphrases and recovery codes. |
 | `cloudvault/__main__.py` | Entry point that runs the command line. |
-| `cloudvault/cli.py` | The commands: init, upload, list and restore. |
+| `cloudvault/cli.py` | The commands: init, upload, list, restore and delete. |
 | `cloudvault/index.py` | The encrypted index of the files in a vault. |
 | `cloudvault/remote.py` | Transfer of encrypted files with rclone. |
-| `cloudvault/vault.py` | Vault operations: create, recover, open, upload and restore. |
+| `cloudvault/vault.py` | Vault operations: create, recover, open, upload, restore and delete. |
 
 See [DESIGN.md](DESIGN.md) for the full security design.
 

@@ -24,24 +24,6 @@ def step_text(step: str) -> str:
     return _STEPS.get(step, "Working")
 
 
-def format_size(size: int) -> str:
-    """Return ``size`` bytes in a readable unit."""
-    if size < 1024:
-        return f"{size} B"
-    value = float(size)
-    unit = ""
-    for unit in ("KiB", "MiB", "GiB", "TiB"):
-        value /= 1024
-        if value < 1023.95:
-            break
-    return f"{value:.1f} {unit}"
-
-
-def count(number: int, one: str, many: str) -> str:
-    """Return the number with the right word."""
-    return f"{number:,} {one if number == 1 else many}"
-
-
 def summary(report: Report, *, upload: bool) -> str:
     """Return one line with the numbers of ``report``."""
     if not upload:

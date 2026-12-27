@@ -22,12 +22,13 @@ import signal
 import sys
 import tempfile
 import termios
+import threading
 import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from cloudvault.cli import _ask_recovery_code, main
+from cloudvault.cli import _ask_recovery_code, _confirmed, main
 from cloudvault.errors import RecoveryCodeError
 from cloudvault.vault import open_vault
 
@@ -557,6 +558,71 @@ class CliWorkflowTest(CliTestCase):
         self.assertIn("restored: photos/a.txt", out)
         self.assertEqual((dest / "photos" / "a.txt").read_bytes(), b"alpha\n")
         self.assertFalse((dest / "photos" / "sub" / "b.txt").exists())
+
+    def delete(self, answer, *paths):
+        """Run ``delete`` in copies of the vault and the cloud."""
+        cloud = self.root / "cloud-copy"
+        if not cloud.exists():
+            shutil.copytree(type(self).cloud_dir, cloud)
+            config = self.vault_dir / "config.json"
+            config.write_text(config.read_text().replace(
+                str(type(self).cloud_dir), str(cloud)
+            ))
+        with patch("sys.stdin", io.StringIO(answer)):
+            result = self.run_cli(
+                ["--vault", str(self.vault_dir), "delete", *paths], [PASS]
+            )
+        _code, out, _err = self.run_cli(
+            ["--vault", str(self.vault_dir), "list"], [PASS]
+        )
+        return *result, out
+
+    def test_delete(self):
+        code, out, err, left = self.delete("y\n", "photos/sub")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(
+            out,
+            "deleted: photos/sub/b.txt\ndeleted: photos/sub/deep/c.bin\n"
+            "2 files deleted\n",
+        )
+        self.assertIn("Delete 2 files (269 B) from the vault?", err)
+        self.assertIn("cannot be undone", err)
+        self.assert_list_ends_with(left, "1 files")
+        self.assertIn("photos/a.txt", left)
+
+    def test_delete_needs_a_yes(self):
+        for answer in ("", "\n", "n\n", "yep\n", "photos\n"):
+            with self.subTest(answer=answer):
+                code, out, err, left = self.delete(answer, "photos/a.txt")
+                self.assertEqual((code, out), (1, ""))
+                self.assertIn("nothing was deleted", err)
+                self.assert_list_ends_with(left, "3 files")
+
+    def test_delete_without_an_input(self):
+        with patch("sys.stdin", None):
+            self.assertFalse(_confirmed("Delete?"))
+
+    def test_typed_before_the_question(self):
+        """The question comes late; an early ``y`` is no answer."""
+        ours, theirs = pty.openpty()
+        self.addCleanup(os.close, ours)
+        with open(theirs, encoding="utf-8") as terminal:
+            os.write(ours, b"y\n")
+            time.sleep(0.2)
+            err = io.StringIO()
+            answer = threading.Timer(1, os.write, (ours, b"n\n"))
+            answer.start()
+            self.addCleanup(answer.join)
+            with patch("sys.stdin", terminal), \
+                    contextlib.redirect_stderr(err):
+                self.assertFalse(_confirmed("Delete?"))
+        self.assertEqual(err.getvalue(), "Delete? [y/N] ")
+
+    def test_delete_with_one_wrong_path(self):
+        code, _out, err, left = self.delete("y\n", "photos/a.txt", "nope")
+        self.assertEqual(code, 1)
+        self.assertNotIn("Delete", err)
+        self.assert_list_ends_with(left, "3 files")
 
     def test_restore_unknown_path_is_exit_1(self):
         dest = self.root / "restore"

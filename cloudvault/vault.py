@@ -12,7 +12,7 @@ import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, Iterator
+from typing import Any, Callable, Iterable, Iterator
 
 from cloudvault._files import (
     TEMP_PREFIX,
@@ -169,6 +169,21 @@ class Vault:
         with self._locked(control) as ctl:
             return self._upload_locked(sources, stored_as, again, ctl)
 
+    def delete(
+        self,
+        entries: Iterable[IndexEntry],
+        *,
+        control: Control | None = None,
+    ) -> Report:
+        """Delete ``entries``, as ``list_files`` gave them, for ever.
+
+        If one of them is not in the vault like that any more, nothing is
+        deleted. Files on this computer are not touched.
+        """
+        chosen = list(entries)
+        with self._locked(control) as ctl:
+            return self._delete_locked(chosen, ctl)
+
     def restore(
         self,
         destination: Path,
@@ -269,26 +284,7 @@ class Vault:
         sources = [_resolve(source) for source in sources]
         newest = self._read_newest_index()
         index = newest.index
-        old_id = newest.index_id
-        highest = newest.highest
-        state = _read_state(self.folder / "state.json")
-        unfinished = {
-            (pair[0], pair[1]) for pair in state["unfinished"]
-        }
-        for number, unreadable_id in newest.unreadable:
-            if (number, unreadable_id) not in unfinished:
-                origin = "Another computer may have made it"
-                if any(number == pair[0] for pair in unfinished):
-                    origin = (
-                        "It is probably an interrupted upload of this "
-                        "computer, but another one may have made it"
-                    )
-                raise VaultStateError(
-                    f"the index {number:012d}.cvlt in the cloud "
-                    f"cannot be read. {origin}. Delete index/"
-                    f"{number:012d}.cvlt in the cloud target only "
-                    "if it is not needed, then try again"
-                )
+        self._refuse_unknown_indexes(newest)
         broken_paths = self._broken_paths(index)
         checked = []
         for source in sources:
@@ -356,14 +352,7 @@ class Vault:
             except OSError:
                 planned_sizes.append(0)
         ctl.plan(len(candidates), sum(planned_sizes))
-        try:
-            record = _read_record(self.folder / _RECORD_NAME)
-        except (VaultStateError, OSError, MemoryError) as exc:
-            self.warnings.append(
-                "the record of uploaded files cannot be used: "
-                + _reason(exc)
-            )
-            record = {}
+        record = self._usable_record()
         broken = set(broken_paths)
         work = self.folder / "work"
         new_files = dict(index.files)
@@ -372,7 +361,6 @@ class Vault:
         new_rows: dict[str, tuple[int, int, int, int]] = {}
         sent_ids: list[str] = []
         sending_index = False
-        local_index: Path | None = None
         try:
             for counter, (src_path, stored) in enumerate(candidates):
                 planned = planned_sizes[counter]
@@ -449,30 +437,88 @@ class Vault:
                 self._add_broken_warnings(broken_paths, done)
                 ctl.commit()
                 return Report(done, skipped, failed, unchanged)
-            names = self.remote.names("index")
-            now = _parse_index_names(names)
-            if not now or max(now) != highest:
+
+            def begun() -> None:
+                nonlocal sending_index
+                sending_index = True
+
+            new_index = self._send_index(
+                newest, new_files, record | new_rows, ctl, begun
+            )
+            self._cleanup_after_upload(index, new_index, done, ctl)
+            self._add_broken_warnings(broken_paths, done)
+        except BaseException:
+            try:
+                ctl.clean_up()
+            finally:
+                if not sending_index:
+                    self._delete_sent(sent_ids, ctl)
+            raise
+        return Report(done, skipped, failed, unchanged)
+
+    def _refuse_unknown_indexes(self, newest: _NewestIndex) -> None:
+        """Stop if a newer index is unreadable and not from here."""
+        state = _read_state(self.folder / "state.json")
+        unfinished = {
+            (pair[0], pair[1]) for pair in state["unfinished"]
+        }
+        for number, unreadable_id in newest.unreadable:
+            if (number, unreadable_id) not in unfinished:
+                origin = "Another computer may have made it"
+                if any(number == pair[0] for pair in unfinished):
+                    origin = (
+                        "It is probably an interrupted upload of this "
+                        "computer, but another one may have made it"
+                    )
                 raise VaultStateError(
-                    "the index in the cloud changed during the upload"
-                )
-            new_generation = highest + 1
-            if new_generation > _GENERATION_MAX:
-                raise VaultStateError(
-                    f"index {highest:012d}.cvlt is the largest "
-                    "possible index number; delete index/"
-                    f"{highest:012d}.cvlt in the cloud target only "
+                    f"the index {number:012d}.cvlt in the cloud "
+                    f"cannot be read. {origin}. Delete index/"
+                    f"{number:012d}.cvlt in the cloud target only "
                     "if it is not needed, then try again"
                 )
-            new_index = Index(
-                vault_id=self.vault_id,
-                generation=new_generation,
-                files=new_files,
-                history=(
-                    index.history
-                    + ((index.generation, old_id),)
-                )[-1000:],
+
+    def _send_index(
+        self,
+        newest: _NewestIndex,
+        files: dict[str, IndexEntry],
+        record: dict[str, tuple[int, int, int, int]],
+        ctl: Control,
+        begun: Callable[[], None],
+    ) -> Index:
+        """Make a new index with ``files`` the newest one in the cloud.
+
+        This is the point of no return: ``begun`` is called right before
+        the index is sent, because it may arrive whatever happens then.
+        ``record`` is saved, without the rows of objects that are gone.
+        """
+        index = newest.index
+        old_id = newest.index_id
+        work = self.folder / "work"
+        names = self.remote.names("index")
+        now = _parse_index_names(names)
+        if not now or max(now) != newest.highest:
+            raise VaultStateError(
+                "the index in the cloud changed meanwhile"
             )
-            local_index = work / f"index-{new_generation:012d}.cvlt"
+        new_generation = newest.highest + 1
+        if new_generation > _GENERATION_MAX:
+            raise VaultStateError(
+                f"index {newest.highest:012d}.cvlt is the largest "
+                "possible index number; delete index/"
+                f"{newest.highest:012d}.cvlt in the cloud target only "
+                "if it is not needed, then try again"
+            )
+        new_index = Index(
+            vault_id=self.vault_id,
+            generation=new_generation,
+            files=files,
+            history=(
+                index.history
+                + ((index.generation, old_id),)
+            )[-1000:],
+        )
+        local_index = work / f"index-{new_generation:012d}.cvlt"
+        try:
             new_id = write_index(
                 new_index, local_index, self.master_key, work
             )
@@ -491,17 +537,10 @@ class Vault:
                 old_id,
                 unfinished_with_new,
             )
-            sending_index = True
-            try:
-                self.remote.upload(
-                    local_index, f"index/{new_generation:012d}.cvlt"
-                )
-            except BaseException:
-                try:
-                    os.unlink(local_index)
-                except OSError:
-                    pass
-                raise
+            begun()
+            self.remote.upload(
+                local_index, f"index/{new_generation:012d}.cvlt"
+            )
             _verify_uploaded(
                 self.remote,
                 f"index/{new_generation:012d}.cvlt",
@@ -509,49 +548,124 @@ class Vault:
                 work,
                 max_encrypted_size(1024**3),
             )
+        finally:
             try:
                 os.unlink(local_index)
             except OSError:
                 pass
-            _write_state(
-                self.folder,
-                new_generation,
-                new_id,
-                [
-                    pair
-                    for pair in unfinished_with_new
-                    if pair[0] > new_generation
-                ],
+        _write_state(
+            self.folder,
+            new_generation,
+            new_id,
+            [
+                pair
+                for pair in unfinished_with_new
+                if pair[0] > new_generation
+            ],
+        )
+        stored_ids = {e.object_id for e in new_index.files.values()}
+        kept = {
+            oid: row for oid, row in record.items() if oid in stored_ids
+        }
+        try:
+            _write_record(self.folder / _RECORD_NAME, kept)
+        except OSError as exc:
+            self.warnings.append(
+                "the record of uploaded files could not be saved: "
+                + _reason(exc)
             )
-            stored_ids = {e.object_id for e in new_index.files.values()}
-            merged = {
-                oid: row
-                for oid, row in record.items()
-                if oid in stored_ids
-            }
-            merged.update(new_rows)
-            try:
-                _write_record(self.folder / _RECORD_NAME, merged)
-            except OSError as exc:
-                self.warnings.append(
-                    "the record of uploaded files could not be saved: "
-                    + _reason(exc)
+        return new_index
+
+    def _usable_record(self) -> dict[str, tuple[int, int, int, int]]:
+        """Return the record of uploaded files, empty if unusable."""
+        try:
+            return _read_record(self.folder / _RECORD_NAME)
+        except (VaultStateError, OSError, MemoryError) as exc:
+            self.warnings.append(
+                "the record of uploaded files cannot be used: "
+                + _reason(exc)
+            )
+            return {}
+
+    def _delete_locked(
+        self, entries: list[IndexEntry], ctl: Control
+    ) -> Report:
+        """Delete ``entries`` inside the lock."""
+        ctl.step("reading")
+        if not entries:
+            raise ValueError("no files given")
+        newest = self._read_newest_index()
+        self._refuse_unknown_indexes(newest)
+        files = dict(newest.index.files)
+        # Only what the user saw: not a newer version of a file, which
+        # another computer may have uploaded since.
+        for entry in entries:
+            if files.get(entry.path) != entry:
+                raise VaultStateError(
+                    "the files in the vault have changed; nothing was "
+                    "deleted. Read the list again"
                 )
-            self._cleanup_after_upload(index, new_index, done, ctl)
-            self._add_broken_warnings(broken_paths, done)
-        except BaseException:
-            try:
-                ctl.clean_up()
-            finally:
-                if local_index is not None:
-                    try:
-                        os.unlink(local_index)
-                    except OSError:
-                        pass
-                if not sending_index:
-                    self._delete_sent(sent_ids, ctl)
+        paths = sorted({entry.path for entry in entries})
+        for path in paths:
+            del files[path]
+        sending_index = False
+
+        def begun() -> None:
+            nonlocal sending_index
+            sending_index = True
+
+        try:
+            new_index = self._send_index(
+                newest, files, self._usable_record(), ctl, begun
+            )
+            self._cleanup_after_delete(newest.index, new_index, ctl)
+        except BaseException as exc:
+            if sending_index:
+                exc.add_note(
+                    "the files may already be gone from the vault; "
+                    "read the list again"
+                )
             raise
-        return Report(done, skipped, failed, unchanged)
+        return Report(paths, [], [])
+
+    def _cleanup_after_delete(
+        self, old_index: Index, new_index: Index, ctl: Control
+    ) -> None:
+        """Delete the objects that the new index no longer needs."""
+        ctl.start_deleting()
+        needed = {e.object_id for e in new_index.files.values()}
+        names = sorted(
+            f"{e.object_id}.cvlt"
+            for e in old_index.files.values()
+            if e.object_id not in needed
+        )
+        deleted = 0
+        reason = ""
+
+        def on_deleted() -> None:
+            nonlocal deleted
+            deleted += 1
+            ctl.cleaned(deleted, len(names))
+
+        ctl.cleaned(0, len(names))
+        try:
+            if not ctl.clean_up_skipped:
+                self.remote.delete_many(
+                    "objects", names, self.folder / "work", on_deleted
+                )
+        except (RemoteError, OSError) as exc:
+            reason = _reason(exc)
+        if ctl.clean_up_skipped:
+            reason = "skipped"
+        if reason and deleted < len(names):
+            self.warnings.append(
+                f"up to {len(names) - deleted} encrypted files of the "
+                "deleted ones are left in the cloud; no list names them "
+                f"any more: {reason}"
+            )
+            # The next change deletes the old indexes too.
+            return
+        self._delete_old_indexes(old_index, new_index, ctl)
 
     def _check_source(
         self, source: Path, stored_as: str | None
@@ -648,6 +762,14 @@ class Vault:
         if left or ctl.clean_up_skipped:
             # The next upload deletes the old indexes too.
             return
+        self._delete_old_indexes(old_index, new_index, ctl)
+
+    def _delete_old_indexes(
+        self, old_index: Index, new_index: Index, ctl: Control
+    ) -> None:
+        """Delete the indexes older than ``old_index``, with warnings."""
+        if ctl.clean_up_skipped:
+            return
         try:
             names = self.remote.names("index")
         except RemoteError as exc:
@@ -684,7 +806,7 @@ class Vault:
         ):
             raise ValueError("destination is inside the cloud target")
         index = self._read_newest_index().index
-        selected = _select(index, paths)
+        selected = select(index.files.values(), paths)
         done: list[str] = []
         failed: list[tuple[str, str]] = []
         cleaned: set[Path] = set()
@@ -1009,9 +1131,11 @@ class Vault:
                 self.warnings.append(f"{reason}: {path}")
 
 
-def _select(index: Index, paths: list[str] | None) -> list[IndexEntry]:
-    """Return the entries of the files and folders ``paths``, sorted."""
-    entries = sorted(index.files.values(), key=lambda e: e.path)
+def select(
+    entries: Iterable[IndexEntry], paths: list[str] | None
+) -> list[IndexEntry]:
+    """Return those that are in ``paths``, files or folders, sorted."""
+    entries = sorted(entries, key=lambda e: e.path)
     if paths is None:
         return entries
     if not paths:
