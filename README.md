@@ -6,7 +6,7 @@ CloudVault encrypts files on this computer before they go to a cloud provider. T
 
 ## Status
 
-Stages 1 and 2 exist. Stage 1 is encryption. Stage 2 is the encrypted index, upload with rclone, and the commands. There is no window yet. The automatic tests use local folders as the target. A small trial with Google Drive also worked: create a vault, upload two small files, restore them and open the vault again with the recovery code. Large files, many files and interrupted uploads have not been tried with a real cloud account.
+Encryption, the encrypted index, upload with rclone, the commands and a window exist. The automatic tests use local folders as the target. A small trial with Google Drive also worked: create a vault, upload two small files, restore them and open the vault again with the recovery code. The window, large files, many files and interrupted uploads have not been tried with a real cloud account.
 
 CloudVault has had no independent security review. Do not use it as the only copy of real files.
 
@@ -26,14 +26,14 @@ The vault also keeps an encrypted index of the files stored. The index is encryp
 - Close databases and virtual machines before encrypting. Files changed through a memory mapping are not safe.
 - Restored files do not keep permissions. They get mode 0600.
 - CloudVault is not protected against malware on the computer.
-- Write down the recovery code when you run `init`. It is shown only once.
+- Write down the recovery code when you make a vault. It is shown only once.
 - Uploading a file again replaces the old version. There is no history of old versions.
 - An upload leaves out files that did not change since the last one. When CloudVault is not sure, it sends the file. The first upload from a computer sends everything.
 - A file changed less than a minute before an upload is sent again by the next one, even if it did not change after that.
 - Only files on btrfs, ext4, xfs or f2fs can be left out. From other places, such as most USB sticks and network folders, every upload sends all files again.
 - `unchanged` does not mean that the copy in the cloud was opened and checked. Only its presence and size are compared. Use `upload --again` when you doubt the copy in the cloud: it sends all given files again.
 - An upload that breaks off changes nothing in the vault.
-- Files deleted on this computer stay in the vault. There is no command to remove a file from the vault.
+- Files deleted on this computer stay in the vault. There is no way yet to remove a file from the vault.
 - Only one computer at a time may upload.
 - Links and empty folders are not stored.
 - Do not put the vault folder inside a folder that another program synchronises.
@@ -48,6 +48,33 @@ python3 -m venv .venv
 ```
 
 Tested with Python 3.14.
+
+## The window
+
+The window needs PySide6. On Fedora:
+
+```sh
+sudo dnf install python3-pyside6
+python3 -m venv --system-site-packages .venv
+```
+
+The second line lets the environment in `.venv` see PySide6. It keeps what is already installed there. Then start the window from the project folder:
+
+```sh
+.venv/bin/python -s -m cloudvault.gui
+```
+
+It uses the same vault as the commands, `~/.local/share/cloudvault`. `--vault FOLDER` chooses another one. For a cloud account, set up rclone first, as for the commands.
+
+- Drag files or folders into the window, or press Upload. Several things are uploaded together, and Cancel undoes all of them.
+- A file or folder with a name that is already at the top of the vault replaces or updates that one, even if it comes from another place. The upload screen shows this before it starts.
+- To restore, select files or folders. A selected folder is restored as a whole, also the files that a search hides. Existing files are only replaced if you tick the box.
+- The window locks after 10 minutes without use, but not during an upload or restore. Lock the screen of your computer too when you leave it.
+- Stop cleaning up, near the end of an upload, only leaves old encrypted files in the cloud. They take space but do no harm.
+- After making a vault, write the recovery code on paper. The window asks for two parts of it. If you close the window before that, it shows the code again when you unlock. Make sure nobody sees your screen, also not through screen sharing.
+- The desktop can remember which folders you opened in file dialogs, and names you copy with Ctrl+C stay on the clipboard after locking.
+
+Tested with PySide6 6.11 on Fedora with KDE.
 
 ## Commands
 
@@ -167,6 +194,9 @@ with TemporaryDirectory() as tmp:
 | File | What it does |
 |---|---|
 | `cloudvault/__init__.py` | Package marker with a short description. |
+| `cloudvault/gui/` | The window: `app.py` is the main window, the others are its screens and helpers. |
+| `cloudvault/control.py` | Progress and Cancel, used by the window. |
+| `cloudvault/_text.py` | Makes names safe to show. |
 | `cloudvault/_files.py` | Low-level helpers for safe file replacement. |
 | `cloudvault/container.py` | Encrypts and decrypts files, and reads metadata. |
 | `cloudvault/errors.py` | Error types used by the other modules. |

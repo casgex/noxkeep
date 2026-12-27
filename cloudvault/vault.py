@@ -12,7 +12,7 @@ import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterable, Iterator
 
 from cloudvault._files import (
     TEMP_PREFIX,
@@ -136,29 +136,39 @@ class Vault:
 
     def upload(
         self,
-        source: Path,
+        source: Path | Iterable[Path],
         *,
         stored_as: str | None = None,
         again: bool = False,
         control: Control | None = None,
     ) -> Report:
-        """Encrypt ``source`` and send it to the cloud."""
+        """Encrypt ``source``, one or several, and send it to the cloud."""
+        if isinstance(source, (str, os.PathLike)):
+            sources = [Path(source)]
+        else:
+            sources = [Path(item) for item in source]
         with self._locked(control) as ctl:
-            return self._upload_locked(Path(source), stored_as, again, ctl)
+            return self._upload_locked(sources, stored_as, again, ctl)
 
     def restore(
         self,
         destination: Path,
         *,
-        path: str | None = None,
+        path: str | Iterable[str] | None = None,
         overwrite: bool = False,
         control: Control | None = None,
     ) -> Report:
-        """Download files from the cloud to ``destination``."""
+        """Download files from the cloud to ``destination``.
+
+        ``path`` is one or several files or folders, or ``None`` for all.
+        """
+        paths = [path] if isinstance(path, str) else path
+        if paths is not None:
+            paths = list(paths)
         try:
             with self._locked(control) as ctl:
                 return self._restore_locked(
-                    Path(destination), path, overwrite, ctl
+                    Path(destination), paths, overwrite, ctl
                 )
         except CancelledError as exc:
             if exc.report is None:
@@ -230,14 +240,14 @@ class Vault:
 
     def _upload_locked(
         self,
-        source: Path,
+        sources: list[Path],
         stored_as: str | None,
         again: bool,
         ctl: Control,
     ) -> Report:
         """Upload inside the lock."""
         ctl.step("reading")
-        source = _resolve(source)
+        sources = [_resolve(source) for source in sources]
         newest = self._read_newest_index()
         index = newest.index
         old_id = newest.index_id
@@ -261,39 +271,31 @@ class Vault:
                     "if it is not needed, then try again"
                 )
         broken_paths = self._broken_paths(index)
-        if stored_as is not None and not isinstance(stored_as, str):
-            raise ValueError("stored_as must be a string")
-        try:
-            source_info = os.lstat(source)
-        except FileNotFoundError as exc:
-            raise ValueError("source does not exist") from exc
-        except OSError as exc:
-            raise ValueError("source is not readable") from exc
-        if stat.S_ISLNK(source_info.st_mode):
-            raise ValueError("source must not be a symbolic link")
-        if not (
-            stat.S_ISREG(source_info.st_mode)
-            or stat.S_ISDIR(source_info.st_mode)
-        ):
-            raise ValueError("source must be a file or a folder")
-        if stored_as is not None:
-            base = stored_as
-        else:
-            base = _resolve(source).name
-        if any(_is_temp_name(part) for part in base.split("/")):
-            raise ValueError(
-                "stored name contains a temporary file name"
-            )
-        _validate_path(base)
-        if _inside(source, self.folder):
-            raise ValueError("source is inside the vault folder")
-        if self.remote.local_path is not None and _inside(
-            source, self.remote.local_path
-        ):
-            raise ValueError("source is inside the cloud target")
-        candidates, skipped, failed = self._walk(
-            source, source_info, base, ctl
-        )
+        checked = []
+        for source in sources:
+            try:
+                source_info, base = self._check_source(source, stored_as)
+            except (ValueError, UnsafePathError) as exc:
+                if len(sources) == 1:
+                    raise
+                # Tell which one of them is wrong.
+                raise type(exc)(f'"{source}": {exc}') from exc
+            checked.append((source, source_info, base))
+        if not checked:
+            raise ValueError("no source given")
+        bases: set[str] = set()
+        for _source, _info, base in checked:
+            if base in bases:
+                raise ValueError(f'two sources have the same name "{base}"')
+            bases.add(base)
+        candidates: list[tuple[Path, str]] = []
+        skipped: list[tuple[str, str]] = []
+        failed: list[tuple[str, str]] = []
+        for source, source_info, base in checked:
+            walked = self._walk(source, source_info, base, ctl)
+            candidates += walked[0]
+            skipped += walked[1]
+            failed += walked[2]
         parent_paths: set[str] = set()
         for existing in index.files:
             prefix = ""
@@ -322,8 +324,8 @@ class Vault:
                         stored,
                         'the vault already has "'
                         + other
-                        + '" there; use --as to store '
-                        "under another name",
+                        + '" there; rename one of them, or '
+                        "upload it under another name",
                     )
                 )
         candidates = kept
@@ -532,6 +534,39 @@ class Vault:
             raise
         return Report(done, skipped, failed, unchanged)
 
+    def _check_source(
+        self, source: Path, stored_as: str | None
+    ) -> tuple[os.stat_result, str]:
+        """Check one source; return its status and its stored name."""
+        if stored_as is not None and not isinstance(stored_as, str):
+            raise ValueError("stored_as must be a string")
+        try:
+            source_info = os.lstat(source)
+        except FileNotFoundError as exc:
+            raise ValueError("source does not exist") from exc
+        except OSError as exc:
+            raise ValueError("source is not readable") from exc
+        if stat.S_ISLNK(source_info.st_mode):
+            raise ValueError("source must not be a symbolic link")
+        if not (
+            stat.S_ISREG(source_info.st_mode)
+            or stat.S_ISDIR(source_info.st_mode)
+        ):
+            raise ValueError("source must be a file or a folder")
+        base = source.name if stored_as is None else stored_as
+        if any(_is_temp_name(part) for part in base.split("/")):
+            raise ValueError(
+                "stored name contains a temporary file name"
+            )
+        _validate_path(base)
+        if _inside(source, self.folder):
+            raise ValueError("source is inside the vault folder")
+        if self.remote.local_path is not None and _inside(
+            source, self.remote.local_path
+        ):
+            raise ValueError("source is inside the cloud target")
+        return source_info, base
+
     def _delete_sent(self, object_ids: list[str], ctl: Control) -> None:
         """Delete the objects of an upload that did not finish."""
         names = [f"objects/{object_id}.cvlt" for object_id in object_ids]
@@ -616,7 +651,7 @@ class Vault:
     def _restore_locked(
         self,
         destination: Path,
-        path: str | None,
+        paths: list[str] | None,
         overwrite: bool,
         ctl: Control,
     ) -> Report:
@@ -630,23 +665,7 @@ class Vault:
         ):
             raise ValueError("destination is inside the cloud target")
         index = self._read_newest_index().index
-        if path is None:
-            selected = sorted(index.files.values(), key=lambda e: e.path)
-        else:
-            wanted = path[:-1] if path.endswith("/") else path
-            if wanted in index.files:
-                selected = [index.files[wanted]]
-            else:
-                selected = sorted(
-                    (
-                        e
-                        for e in index.files.values()
-                        if e.path.startswith(wanted + "/")
-                    ),
-                    key=lambda e: e.path,
-                )
-                if not selected:
-                    raise ValueError("no such path in the vault")
+        selected = _select(index, paths)
         done: list[str] = []
         failed: list[tuple[str, str]] = []
         cleaned: set[Path] = set()
@@ -914,8 +933,9 @@ class Vault:
                         "build on the one this computer knows, so "
                         "files uploaded from here may be missing (or "
                         "it was not used for more than 1000 uploads); "
-                        "use init --recover with a new vault folder, "
-                        "then upload them again"
+                        "open the vault with its recovery code in a new "
+                        "vault folder (init --recover), then upload them "
+                        "again"
                     )
                 _write_state(
                     self.folder,
@@ -966,17 +986,78 @@ class Vault:
                 self.warnings.append(f"{reason}: {path}")
 
 
+def _select(index: Index, paths: list[str] | None) -> list[IndexEntry]:
+    """Return the entries of the files and folders ``paths``, sorted."""
+    entries = sorted(index.files.values(), key=lambda e: e.path)
+    if paths is None:
+        return entries
+    if not paths:
+        raise ValueError("no path given")
+    wanted = {p[:-1] if p.endswith("/") else p for p in paths}
+    found: set[str] = set()
+    selected = []
+    for entry in entries:
+        # The path itself and every folder above it.
+        names = {entry.path}
+        for position, char in enumerate(entry.path):
+            if char == "/":
+                names.add(entry.path[:position])
+        matching = names & wanted
+        if matching:
+            found |= matching
+            selected.append(entry)
+    if found != wanted:
+        raise ValueError("no such path in the vault")
+    return selected
+
+
+@contextlib.contextmanager
+def _controlled(
+    target: Remote, control: Control | None
+) -> Iterator[Control]:
+    """Let ``control`` report and cancel an operation without a vault."""
+    ctl = control if control is not None else Control()
+    ctl.begin()
+    target.control = control
+    try:
+        yield ctl
+    except CancelledError:
+        raise
+    except Exception as exc:
+        if ctl.close():
+            raise CancelledError("cancelled") from exc
+        raise
+    finally:
+        target.control = None
+        ctl.end()
+
+
 def create_vault(
     folder: Path,
     remote: str,
     passphrase: str,
     *,
     params: KdfParams = KdfParams(),
+    control: Control | None = None,
 ) -> str:
     """Create a new vault; return its recovery code."""
     _passphrase_for_creation(passphrase)
     target = Remote(remote)
     folder = _resolve(folder)
+    with _controlled(target, control) as ctl:
+        key = _create_locked(folder, target, passphrase, params, ctl)
+    return to_recovery_code(key)
+
+
+def _create_locked(
+    folder: Path,
+    target: Remote,
+    passphrase: str,
+    params: KdfParams,
+    ctl: Control,
+) -> bytes:
+    """Create the vault; return its master key."""
+    ctl.step("reading")
     _check_overlap(folder, target)
     existed = _check_new_folder(folder)
     if not target.is_empty():
@@ -1005,6 +1086,7 @@ def create_vault(
         made.append(local_index)
         if not target.is_empty():
             raise VaultStateError("the cloud target is not empty")
+        ctl.step("sending")
         sending_index = True
         target.upload(local_index, "index/000000000001.cvlt")
         _verify_uploaded(
@@ -1014,6 +1096,8 @@ def create_vault(
             work,
             max_encrypted_size(1024**3),
         )
+        ctl.commit()
+        ctl.step("finishing")
         try:
             os.unlink(local_index)
         except OSError:
@@ -1021,24 +1105,34 @@ def create_vault(
         _write_state(folder, 1, index_id, [])
         made.append(folder / "state.json")
     except BaseException as first:
-        _remove_made(made, folder / "work")
-        if sending_index:
-            try:
-                target.delete("index/000000000001.cvlt")
-            except Exception:
-                if isinstance(first, Exception):
-                    reason = str(first) or first.__class__.__name__
-                    raise VaultStateError(
-                        reason
-                        + "; delete index/000000000001.cvlt in the "
-                        "cloud target before you try again"
-                    ) from first
-                first.add_note(
-                    "delete index/000000000001.cvlt in the cloud "
-                    "target before you try again"
-                )
+        try:
+            ctl.clean_up()
+        finally:
+            _remove_made(made, folder / "work")
+            if sending_index:
+                _delete_first_index(target, first)
         raise
-    return to_recovery_code(key)
+    return key
+
+
+def _delete_first_index(target: Remote, first: BaseException) -> None:
+    """Delete the index of a vault that was not finished.
+
+    If that fails, tell the user which file to delete.
+    """
+    advice = (
+        "delete index/000000000001.cvlt in the cloud target before you "
+        "try again"
+    )
+    try:
+        target.delete("index/000000000001.cvlt")
+    except Exception:
+        if isinstance(first, Exception) and not isinstance(
+            first, CancelledError
+        ):
+            reason = str(first) or first.__class__.__name__
+            raise VaultStateError(f"{reason}; {advice}") from first
+        first.add_note(advice)
 
 
 def recover_vault(
@@ -1048,12 +1142,29 @@ def recover_vault(
     passphrase: str,
     *,
     params: KdfParams = KdfParams(),
+    control: Control | None = None,
 ) -> list[str]:
     """Recover a vault from a recovery code; return warnings."""
     key = from_recovery_code(recovery_code)
     _passphrase_for_creation(passphrase)
     target = Remote(remote)
     folder = _resolve(folder)
+    with _controlled(target, control) as ctl:
+        return _recover_locked(
+            folder, target, key, passphrase, params, ctl
+        )
+
+
+def _recover_locked(
+    folder: Path,
+    target: Remote,
+    key: bytes,
+    passphrase: str,
+    params: KdfParams,
+    ctl: Control,
+) -> list[str]:
+    """Read the newest index, then make the vault folder."""
+    ctl.step("reading")
     _check_overlap(folder, target)
     existed = _check_new_folder(folder)
     temp_dir = tempfile.mkdtemp(prefix="cloudvault-recover-")
@@ -1080,6 +1191,8 @@ def recover_vault(
         warnings = list(helper.warnings)
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
+    ctl.commit()
+    ctl.step("finishing")
     made: list[Path] = []
     try:
         _make_folder_tree(folder, made, existed=existed)
@@ -1275,6 +1388,14 @@ def _read_config(path: Path) -> dict[str, Any]:
 
 def _read_state(path: Path) -> dict[str, Any]:
     """Read and validate ``state.json``."""
+    if not os.path.lexists(path):
+        raise VaultStateError(
+            "state.json is missing in the vault folder. If you have the "
+            "recovery code, open the vault with it in a new vault folder. "
+            "If making the vault was interrupted before you saw the code, "
+            "no file was uploaded yet: make a new vault in another vault "
+            "folder and in an empty place in the cloud"
+        )
     document = _read_json_file(path)
     if not isinstance(document, dict) or set(document) != {
         "format",

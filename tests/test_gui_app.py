@@ -1,0 +1,938 @@
+"""Tests for the main window: work, locking, closing and signals."""
+
+import fcntl
+import functools
+import gc
+import io
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+import unittest
+import weakref
+from contextlib import redirect_stderr
+from pathlib import Path
+from unittest.mock import patch
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+try:
+    from PySide6.QtCore import QEvent, QPoint, Qt
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import (
+        QApplication,
+        QLabel,
+        QLineEdit,
+        QListWidget,
+        QMessageBox,
+        QPushButton,
+        QTreeView,
+    )
+except ImportError as exc:
+    raise unittest.SkipTest("PySide6 is missing") from exc
+
+import cloudvault.gui.app as app_module
+import cloudvault.vault as vault_module
+from cloudvault.control import Control
+from cloudvault.errors import RemoteError
+from cloudvault.gui.app import MainWindow
+from cloudvault.gui.files import FilesPage
+from cloudvault.gui.start import CodePage, SetupPage, StartPage, UnlockPage
+from cloudvault.gui.task import Task, rclone_targets
+from cloudvault.gui.transfer import (
+    ProgressPage,
+    RestorePage,
+    ResultPage,
+    UploadPage,
+)
+from cloudvault.keys import to_recovery_code
+from cloudvault.remote import Remote
+from cloudvault.vault import create_vault, open_vault, recover_vault
+
+from tests.test_vault import FAST_PARAMS, VaultTestCase
+
+APP = QApplication.instance() or QApplication([])
+MARKER = "recovery-code-not-confirmed"
+
+
+class WindowTestCase(VaultTestCase):
+    """Drives a real window with a local folder as the cloud."""
+
+    def setUp(self):
+        super().setUp()
+        for name, real in (
+            ("create_vault", create_vault),
+            ("recover_vault", recover_vault),
+        ):
+            fast = functools.partial(real, params=FAST_PARAMS)
+            patcher = patch.object(app_module, name, fast)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def window(self, **options):
+        """Show a window for ``vault_dir``."""
+        window = MainWindow(self.vault_dir, **options)
+        self.addCleanup(self.drop, window)
+        window.show()
+        return window
+
+    def drop(self, window):
+        """Stop everything of ``window``."""
+        if window.task is not None:
+            window.task.control.cancel()
+            window.task.control.skip_clean_up()
+            window.task.wait()
+        if window._targets is not None:
+            window._targets.wait()
+        window._quitting = True
+        window.close()
+        window.deleteLater()
+        APP.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+    def wait(self, condition, seconds=15):
+        """Let the window work until ``condition()`` is true."""
+        end = time.monotonic() + seconds
+        while not condition():
+            self.assertLess(time.monotonic(), end, "waited too long")
+            QTest.qWait(10)
+
+    def wait_page(self, window, kind):
+        """Wait for a screen of class ``kind`` and return it."""
+        self.wait(lambda: isinstance(window.page, kind))
+        return window.page
+
+    def press(self, window, name):
+        """Press a button of the current screen."""
+        button = window.page.findChild(QPushButton, name)
+        self.assertTrue(button.isEnabled(), name)
+        button.click()
+
+    def type_in(self, window, name, text):
+        """Fill a field of the current screen."""
+        window.page.findChild(QLineEdit, name).setText(text)
+
+    def text(self, window, name):
+        """Return the text of a label of the current screen."""
+        return window.page.findChild(QLabel, name).text()
+
+    def unlocked(self, **options):
+        """Return a window that shows the files of an existing vault."""
+        if not self.vault_dir.exists():
+            self.create()
+        window = self.window(**options)
+        self.type_in(window, "passphraseEdit", self.passphrase)
+        self.press(window, "unlockButton")
+        self.wait_page(window, FilesPage)
+        self.wait(lambda: window.task is None)
+        return window
+
+    def slow(self, limit="1M"):
+        """Make every transfer slow."""
+        patcher = patch.dict(os.environ, {"RCLONE_BWLIMIT": limit})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def start_upload(self, window, *sources):
+        """Upload ``sources`` through the screen."""
+        window.show_upload(list(sources))
+        self.press(window, "startButton")
+
+    def fill_setup(self, window, code=None):
+        """Fill in the form for a new or an existing vault."""
+        page = window.page
+        page.target_box.setCurrentText(str(self.cloud_dir))
+        if code is not None:
+            self.type_in(window, "codeEdit", code)
+        self.type_in(window, "passphraseEdit", self.passphrase)
+        self.type_in(window, "repeatEdit", self.passphrase)
+
+    def confirm_code(self, window):
+        """Type the two groups back; return the whole code."""
+        page = window.page
+        code = self.text(window, "codeLabel").replace("\n", "-")
+        self.press(window, "writtenButton")
+        groups = [g for g in code.split("-") if g]
+        for name, number in zip(("firstEdit", "secondEdit"), page.asked):
+            self.type_in(window, name, groups[number])
+        self.press(window, "confirmButton")
+        return "-".join(groups)
+
+    def questions(self, window):
+        """Return the open questions."""
+        return [
+            box
+            for box in window.findChildren(QMessageBox)
+            if box.isVisible()
+        ]
+
+
+class Setup(WindowTestCase):
+    """Creating, recovering and unlocking."""
+
+    def test_create(self):
+        window = self.window()
+        self.assertIsInstance(window.page, StartPage)
+        self.press(window, "createButton")
+        self.assertIsInstance(window.page, SetupPage)
+        self.fill_setup(window)
+        self.press(window, "okButton")
+        self.assertIsInstance(window.page, ProgressPage)
+        self.wait_page(window, CodePage)
+        self.assertTrue((self.vault_dir / MARKER).exists())
+        code = self.confirm_code(window)
+        self.assertFalse((self.vault_dir / MARKER).exists())
+        self.wait_page(window, FilesPage)
+        self.wait(lambda: window.task is None)
+        self.assertEqual(window.entries, [])
+        key = open_vault(self.vault_dir, self.passphrase).master_key
+        self.assertEqual(code, to_recovery_code(key))
+
+    def test_unconfirmed_code_is_shown_again(self):
+        window = self.window()
+        window.show_setup(False)
+        self.fill_setup(window)
+        self.press(window, "okButton")
+        self.wait_page(window, CodePage)
+        code = self.text(window, "codeLabel")
+        self.assertFalse(window.close())
+        box = self.questions(window)[0]
+        self.assertIn("shown again", box.text())
+        box.defaultButton().click()
+        self.assertTrue(window.isVisible())
+        window.close()
+        self.questions(window)[0].buttons()[0].click()
+        self.wait(lambda: not window.isVisible(), 2)
+
+        window = self.window()
+        self.type_in(window, "passphraseEdit", self.passphrase)
+        self.press(window, "unlockButton")
+        self.wait_page(window, CodePage)
+        self.assertEqual(self.text(window, "codeLabel"), code)
+        self.confirm_code(window)
+        self.wait_page(window, FilesPage)
+
+    def test_failed_setup_keeps_the_form(self):
+        (self.cloud_dir / "other").write_bytes(b"x")
+        window = self.window()
+        self.press(window, "createButton")
+        self.fill_setup(window)
+        self.press(window, "okButton")
+        page = self.wait_page(window, SetupPage)
+        self.assertIn("not empty", page.error_banner.text())
+        self.assertEqual(page.passphrase_edit.text(), self.passphrase)
+        self.assertFalse(self.vault_dir.exists())
+
+    def test_recover(self):
+        code = self.create()
+        self.vault_dir = self.root / "second"
+        window = self.window()
+        self.press(window, "recoverButton")
+        self.fill_setup(window, code)
+        self.press(window, "okButton")
+        self.wait_page(window, FilesPage)
+        self.wait(lambda: window.task is None)
+        self.assertEqual(window.entries, [])
+        self.assertFalse((self.vault_dir / MARKER).exists())
+
+    def test_wrong_passphrase(self):
+        self.create()
+        window = self.window()
+        self.type_in(window, "passphraseEdit", "wrong")
+        self.press(window, "unlockButton")
+        page = window.page
+        self.assertFalse(page.passphrase_edit.isEnabled())
+        self.wait(lambda: window.task is None)
+        self.assertIsInstance(page, UnlockPage)
+        self.assertTrue(page.error_banner.text())
+        self.assertTrue(page.passphrase_edit.isEnabled())
+        self.assertIsNone(window.vault)
+
+    def test_targets_come_from_rclone(self):
+        self.assertEqual(rclone_targets(Control()), [])
+        (self.root / "rclone.conf").write_text(
+            "[one]\ntype = local\n[two]\ntype = local\n"
+        )
+        self.assertEqual(
+            rclone_targets(Control()), ["one:cloudvault", "two:cloudvault"]
+        )
+        window = self.window()
+        self.press(window, "createButton")
+        self.wait(lambda: window._targets is None)
+        self.assertEqual(window.page.target_box.count(), 2)
+        self.assertEqual(window.page.target_box.currentText(), "")
+
+
+class Transfers(WindowTestCase):
+    """Uploads and restores through the screens."""
+
+    def test_upload_and_restore(self):
+        window = self.unlocked()
+        folder = self.make_tree(
+            self.root / "from" / "docs", {"a": b"a", "s/b": b"bb"}
+        )
+        note = self.write_file(self.root / "from" / "note", b"note")
+        self.start_upload(window, folder, note)
+        page = self.wait_page(window, ResultPage)
+        self.assertEqual(self.text(window, "titleLabel"), "Upload finished")
+        self.assertIn("3 uploaded", self.text(window, "summaryLabel"))
+        self.press(window, "doneButton")
+        del page
+        self.wait_page(window, FilesPage)
+        self.wait(lambda: window.task is None)
+        self.assertEqual(len(window.entries), 3)
+
+        window.page.findChild(QTreeView, "filesView").selectAll()
+        self.press(window, "restoreButton")
+        page = window.page
+        self.assertIsInstance(page, RestorePage)
+        self.assertIn("3 files", self.text(window, "countLabel"))
+        page.set_destination(self.root / "out")
+        self.press(window, "startButton")
+        self.wait_page(window, ResultPage)
+        self.assertIn("3 restored", self.text(window, "summaryLabel"))
+        self.assertEqual((self.root / "out/docs/s/b").read_bytes(), b"bb")
+        self.press(window, "doneButton")
+        self.assertIsInstance(window.page, FilesPage)
+
+        window.show_restore(["note"])
+        window.page.set_destination(self.root / "out")
+        self.press(window, "startButton")
+        self.wait_page(window, ResultPage)
+        details = window.page.findChild(QListWidget, "detailsList")
+        self.assertEqual(details.count(), 1)
+        self.assertIn("Failed: note", details.item(0).text())
+        self.assertIn("not everything", self.text(window, "titleLabel"))
+
+    def test_wrong_source_returns_to_the_form(self):
+        window = self.unlocked()
+        note = self.write_file(self.root / "note", b"note")
+        window.show_upload([note])
+        note.unlink()
+        self.press(window, "startButton")
+        self.wait(lambda: window.task is None)
+        page = window.page
+        self.assertIsInstance(page, UploadPage)
+        self.assertEqual(page.sources(), [note])
+        self.assertIn("does not exist", self.text(
+            window, "errorBannerText"))
+
+    def test_cancel_upload(self):
+        window = self.unlocked()
+        before = self.cloud_snapshot()
+        self.slow()
+        big = self.write_file(self.root / "big", os.urandom(8_000_000))
+        self.start_upload(window, big)
+        self.wait(
+            lambda: window.task.latest is not None
+            and window.task.latest.step == "sending"
+        )
+        self.press(window, "cancelButton")
+        self.assertIn("Cancelling", self.text(window, "stepLabel"))
+        self.wait_page(window, ResultPage)
+        self.assertEqual(
+            self.text(window, "titleLabel"), "Upload cancelled"
+        )
+        self.assertIn("Nothing", self.text(window, "summaryLabel"))
+        self.assertEqual(self.cloud_snapshot(), before)
+
+    def test_too_late_to_cancel(self):
+        window = self.unlocked()
+        go_on = threading.Event()
+        self.addCleanup(go_on.set)
+        real = Remote.upload
+
+        def upload(remote, local, name):
+            if name.startswith("index/"):
+                go_on.wait(10)
+            real(remote, local, name)
+
+        note = self.write_file(self.root / "note", b"note")
+        with patch.object(Remote, "upload", upload):
+            self.start_upload(window, note)
+            self.wait(
+                lambda: window.task.latest is not None
+                and window.task.latest.step == "finishing"
+            )
+            window.cancel()
+            button = window.page.findChild(QPushButton, "cancelButton")
+            self.assertIn("Too late", button.text())
+            self.assertFalse(button.isEnabled())
+            go_on.set()
+            self.wait_page(window, ResultPage)
+        self.assertEqual(self.text(window, "titleLabel"), "Upload finished")
+
+    def test_list_fails_after_an_upload(self):
+        """The old list must not look like the new one."""
+        window = self.unlocked()
+        self.start_upload(window, self.write_file(self.root / "f", b"x"))
+        self.wait_page(window, ResultPage)
+        with patch.object(Remote, "names", side_effect=RemoteError("gone")):
+            self.press(window, "doneButton")
+            self.wait_page(window, FilesPage)
+            self.wait(lambda: window.task is None)
+        self.assertIn("not read yet", self.text(window, "emptyLabel"))
+        self.assertIsNone(window.entries)
+
+    def test_all_warnings_after_a_restore(self):
+        window = self.unlocked()
+        source = self.root / "many"
+        for number in range(7):
+            self.write_file(source / str(number), b"x")
+        window.vault.upload(source)
+        for path in (self.cloud_dir / "objects").iterdir():
+            path.unlink()
+        window.refresh()
+        self.wait(lambda: window.entries and window.task is None)
+        window.restore(None, self.root / "out", False)
+        self.wait_page(window, ResultPage)
+        window.show_files()
+        self.press(window, "warningsButton")
+        shown = window.page.findChild(QListWidget, "detailsList")
+        self.assertEqual(shown.count(), 7)
+
+    def test_vault_in_use_shows_no_old_warnings(self):
+        window = self.unlocked()
+        window.vault.warnings = ["old"]
+        source = self.write_file(self.root / "f", b"x")
+        with open(self.vault_dir / "lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.start_upload(window, source)
+            page = self.wait_page(window, ResultPage)
+        self.assertIn("in use", page.problemBanner.text())
+        self.assertEqual(page.detailsList.count(), 0)
+
+    def test_list_fails(self):
+        self.create()
+        with patch.object(
+            Remote, "names", side_effect=RemoteError("no <b>answer\x1b")
+        ):
+            window = self.unlocked()
+            banner = self.text(window, "errorBannerText")
+            self.assertEqual(banner, "No <b>answer\\x1b")
+        self.press(window, "uploadButton")
+        self.assertIsInstance(window.page, FilesPage)
+        self.assertIn("Refresh", self.text(window, "errorBannerText"))
+        self.press(window, "refreshButton")
+        self.wait_page(window, FilesPage)
+        self.wait(lambda: window.task is None)
+        self.assertEqual(self.text(window, "errorBannerText"), "")
+
+
+class LockAndClose(WindowTestCase):
+    """The key must be forgotten, and work must end in good order."""
+
+    def test_lock_forgets_everything(self):
+        window = self.unlocked()
+        window.show_upload([self.write_file(self.root / "n", b"n")])
+        window.lock()
+        self.assertIsInstance(window.page, UnlockPage)
+        self.assertIsNone(window.vault)
+        self.assertIsNone(window.entries)
+        APP.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        self.assertEqual(window.findChildren(FilesPage), [])
+        self.assertEqual(window.findChildren(UploadPage), [])
+
+    def test_lock_when_unused(self):
+        window = self.unlocked(lock_after=1.0)
+        for _ in range(8):
+            QTest.qWait(200)
+            QTest.mouseMove(window.windowHandle(), QPoint(5, 5))
+            QTest.keyClick(window.windowHandle(), Qt.Key.Key_Shift)
+        self.assertIsNotNone(window.vault)
+        self.wait(lambda: window.vault is None, 4)
+        self.assertIsInstance(window.page, UnlockPage)
+
+    def test_default_time(self):
+        self.assertEqual(app_module.LOCK_AFTER_SECONDS, 600)
+        self.assertEqual(self.window()._lock_after, 600)
+
+    def test_typed_passphrase_is_dropped(self):
+        self.create()
+        window = self.window(lock_after=0.3)
+        self.type_in(window, "passphraseEdit", "typed")
+        page = window.page
+        self.wait(lambda: window.page is not page, 4)
+        self.assertEqual(window.page.passphrase_edit.text(), "")
+
+    def test_no_lock_during_an_upload(self):
+        window = self.unlocked(lock_after=1.0)
+        self.slow("2M")
+        big = self.write_file(self.root / "big", os.urandom(4_000_000))
+        started = time.monotonic()
+        self.start_upload(window, big)
+        page = window.page
+        while window.task is not None:
+            self.assertIs(window.page, page)
+            self.assertIsNotNone(window.vault)
+            QTest.qWait(10)
+        self.assertGreater(time.monotonic() - started, 1.2)
+        self.assertIsInstance(window.page, ResultPage)
+        # The time begins again when the upload ends.
+        QTest.qWait(500)
+        self.assertIsNotNone(window.vault)
+        self.wait(lambda: window.vault is None, 4)
+
+    def test_no_lock_while_unlocking(self):
+        self.create()
+        real = app_module.open_vault
+
+        def slow_open(*args):
+            time.sleep(1.2)
+            return real(*args)
+
+        with patch.object(app_module, "open_vault", slow_open):
+            window = self.window(lock_after=0.3)
+            self.type_in(window, "passphraseEdit", self.passphrase)
+            page = window.page
+            self.press(window, "unlockButton")
+            for _ in range(8):
+                QTest.qWait(100)
+                self.assertIsNotNone(window.task)
+                self.assertIs(window.page, page)
+            window._lock_after = 600
+            self.wait_page(window, FilesPage)
+
+    def test_python_waits_for_the_work(self):
+        """A daemon thread would leave readable temporary files."""
+        window = self.unlocked()
+        self.slow()
+        big = self.write_file(self.root / "big", os.urandom(4_000_000))
+        self.start_upload(window, big)
+        threads = [
+            thread
+            for thread in threading.enumerate()
+            if thread.name == "cloudvault-work"
+        ]
+        self.assertEqual([thread.daemon for thread in threads], [False])
+
+    def test_close_during_an_upload(self):
+        window = self.unlocked()
+        before = self.cloud_snapshot()
+        self.slow()
+        big = self.write_file(self.root / "big", os.urandom(8_000_000))
+        self.start_upload(window, big)
+        self.wait(
+            lambda: window.task.latest is not None
+            and window.task.latest.step == "sending"
+        )
+        self.assertFalse(window.close())
+        self.questions(window)[0].defaultButton().click()
+        QTest.qWait(50)
+        self.assertIsNotNone(window.task)
+        window.close()
+        window.close()
+        self.assertEqual(len(self.questions(window)), 1)
+        self.questions(window)[0].buttons()[0].click()
+        self.wait(lambda: not window.isVisible())
+        self.assertIsNone(window.task)
+        self.assertIsNone(window.vault)
+        self.assertEqual(self.cloud_snapshot(), before)
+
+    def test_question_goes_away_when_the_work_ends(self):
+        window = self.unlocked()
+        self.slow("2M")
+        big = self.write_file(self.root / "big", os.urandom(3_000_000))
+        self.start_upload(window, big)
+        window.close()
+        self.assertEqual(len(self.questions(window)), 1)
+        self.wait_page(window, ResultPage)
+        self.assertEqual(self.questions(window), [])
+        self.assertTrue(window.isVisible())
+        self.assertTrue(window.close())
+
+    def test_new_vault_shows_its_code_before_closing(self):
+        """Closing too late to cancel must not lose the code."""
+        window = self.window()
+        window.show_setup(False)
+        self.fill_setup(window)
+        real = app_module.open_vault
+
+        def slow_open(*args):
+            time.sleep(0.5)
+            return real(*args)
+
+        with patch.object(app_module, "open_vault", slow_open):
+            self.press(window, "okButton")
+            self.wait(lambda: (self.vault_dir / MARKER).exists())
+            window.close()
+            self.questions(window)[0].buttons()[0].click()
+            self.wait_page(window, CodePage)
+        self.assertTrue(window.isVisible())
+
+    def test_result_is_told_after_a_lock(self):
+        """Nobody may miss that a backup is not complete."""
+        window = self.unlocked(lock_after=0.6)
+        source = self.write_file(self.root / "in" / "good", b"x").parent
+        self.write_file(source / "bad", b"x").chmod(0)
+        self.start_upload(window, source)
+        self.wait_page(window, ResultPage)
+        self.wait_page(window, UnlockPage)
+        window._lock_after = 600
+        text = window.page.note_banner.text()
+        self.assertIn("not everything worked", text)
+        self.assertIn("1 failed", text)
+        self.assertNotIn("bad", text)
+        self.type_in(window, "passphraseEdit", self.passphrase)
+        self.press(window, "unlockButton")
+        self.wait_page(window, FilesPage)
+        window.lock()
+        self.assertEqual(window.page.note_banner.text(), "")
+
+    def test_upload_that_did_not_start_is_told_after_a_lock(self):
+        window = self.unlocked()
+        self.start_upload(window, self.root / "missing")
+        self.wait(lambda: window.task is None)
+        self.assertIsInstance(window.page, UploadPage)
+        window.lock()
+        self.assertEqual(
+            window.page.note_banner.text(), "Upload did not start"
+        )
+        # Not after the user has left the form.
+        window = self.unlocked()
+        self.start_upload(window, self.root / "missing")
+        self.wait(lambda: window.task is None)
+        self.press(window, "backButton")
+        window.show_upload([])
+        window.lock()
+        self.assertEqual(window.page.note_banner.text(), "")
+
+    def test_code_is_not_locked_away(self):
+        """Without the marker, the code would never be shown again."""
+        window = self.window(lock_after=0.4)
+        window.show_setup(False)
+        self.fill_setup(window)
+        with patch.object(app_module, "_set_marker", lambda _folder: None):
+            self.press(window, "okButton")
+            page = self.wait_page(window, CodePage)
+            QTest.qWait(1000)
+            self.assertIs(window.page, page)
+        self.wait_page(window, UnlockPage)
+        self.assertTrue((self.vault_dir / MARKER).exists())
+
+    def test_use_of_a_dialog_counts(self):
+        window = self.unlocked(lock_after=1.0)
+        dialog = QMessageBox(window)
+        dialog.open()
+        for _ in range(10):
+            QTest.qWait(200)
+            QTest.keyClick(dialog.windowHandle(), Qt.Key.Key_Shift)
+        self.assertIsNotNone(window.vault)
+        self.wait(lambda: window.vault is None, 4)
+
+    def test_lock_after_sleep(self):
+        """The first movement after waking must not keep it open."""
+        for place, page in enumerate((FilesPage, UnlockPage)):
+            with self.subTest(page=page):
+                window = self.unlocked()
+                if page is UnlockPage:
+                    window.lock()
+                    self.type_in(window, "passphraseEdit", "typed")
+                later = app_module._now() + 8 * 3600
+                with patch.object(app_module, "_now", lambda: later):
+                    QTest.mouseMove(
+                        window.windowHandle(), QPoint(9 + place, 9)
+                    )
+                    self.assertIsNone(window.vault)
+                    self.assertIsInstance(window.page, UnlockPage)
+                    self.assertEqual(window.page.passphrase_edit.text(), "")
+                    # Typing works at once.
+                    window.page.passphrase_edit.setFocus()
+                    QTest.keyClick(window.windowHandle(), Qt.Key.Key_A)
+                    self.assertEqual(
+                        window.page.passphrase_edit.text(), "a"
+                    )
+
+    def test_tasks_keep_nothing(self):
+        """Python may keep a finished task for a long time."""
+        tasks = []
+        real = Task.start
+
+        def start(task):
+            tasks.append(task)
+            real(task)
+
+        with patch.object(Task, "start", start):
+            window = self.unlocked()
+            window.unlock("wrong")
+            self.wait(lambda: window.task is None)
+        self.assertEqual(len(tasks), 3)
+        for task in tasks:
+            self.assertIsNone(task.result)
+            self.assertIsNone(task.error)
+
+    def test_planted_marker(self):
+        """Only a real file counts, and a link is not followed."""
+        self.create()
+        marker = self.vault_dir / MARKER
+        marker.mkdir()
+        self.unlocked()
+        marker.rmdir()
+        marker.symlink_to(self.root / "target")
+        self.unlocked()
+        app_module._set_marker(self.vault_dir)
+        self.assertFalse((self.root / "target").exists())
+
+    def test_lock_frees_the_vault(self):
+        # Python must not clean up by chance.
+        gc.disable()
+        self.addCleanup(gc.enable)
+        window = self.unlocked()
+        window.show_restore(None)
+        self.start_upload(window, self.write_file(self.root / "f", b"x"))
+        self.wait_page(window, ResultPage)
+        window.refresh()
+        self.wait(lambda: window.task is None)
+        window.restore(None, self.root / "out", False)
+        self.wait_page(window, ResultPage)
+        vault = weakref.ref(window.vault)
+        window.lock()
+        QTest.qWait(100)
+        self.assertIsNone(vault())
+
+    def close_too_late(self, change):
+        """Choose "Cancel and close" while the upload ends."""
+        window = self.unlocked()
+        source = self.write_file(self.root / "in" / "good", b"x").parent
+        change(source)
+        real = window.vault.upload
+
+        def slow_end(*args, **kwargs):
+            report = real(*args, **kwargs)
+            time.sleep(0.8)
+            return report
+
+        with patch.object(window.vault, "upload", slow_end):
+            self.start_upload(window, source)
+            task = window.task
+            self.wait(lambda: task.control._state == "ended")
+            window.close()
+            self.questions(window)[0].buttons()[0].click()
+            self.wait(lambda: window.task is None)
+        return window
+
+    def test_close_too_late_after_success(self):
+        window = self.close_too_late(lambda _source: None)
+        self.assertFalse(window.isVisible())
+
+    def test_close_too_late_shows_what_failed(self):
+        window = self.close_too_late(
+            lambda source: self.write_file(source / "bad", b"").chmod(0)
+        )
+        self.assertTrue(window.isVisible())
+        self.assertIsInstance(window.page, ResultPage)
+        self.assertIn("1 failed", self.text(window, "summaryLabel"))
+        self.assertTrue(window.close())
+
+    def test_errors_keep_no_frames(self):
+        """Frames would keep the passphrase and the key alive."""
+        window = self.window()
+        done = []
+
+        def work(_control):
+            try:
+                raise ValueError("first")
+            except ValueError as exc:
+                raise RuntimeError("second") from exc
+
+        task = Task(work, done.append, window)
+        task.start()
+        self.wait(lambda: done)
+        self.assertIsNone(task.error.__traceback__)
+        self.assertIsNone(task.error.__cause__.__traceback__)
+
+    def test_program_errors_show_no_names(self):
+        hooks = (sys.excepthook, sys.unraisablehook)
+        stream = io.StringIO()
+        try:
+            app_module._install_hooks()
+            try:
+                raise ValueError("/home/someone/secret-name")
+            except ValueError as exc:
+                with redirect_stderr(stream):
+                    sys.excepthook(type(exc), exc, exc.__traceback__)
+        finally:
+            sys.excepthook, sys.unraisablehook = hooks
+        self.assertIn("ValueError at test_gui_app.py", stream.getvalue())
+        self.assertNotIn("secret", stream.getvalue())
+
+
+DRIVER = """
+import sys
+from pathlib import Path
+from PySide6.QtCore import QTimer
+import cloudvault.gui.app as app
+real = app.MainWindow.__init__
+def init(self, *args):
+    real(self, *args)
+    timer = QTimer(self)
+    def step():
+        if self.vault is None and self.task is None:
+            self.unlock(sys.argv[2])
+        elif self.entries and self.task is None:
+            timer.stop()
+            self.restore(None, Path(sys.argv[3]), False)
+            print("restoring", flush=True)
+    timer.timeout.connect(step)
+    timer.start(20)
+app.MainWindow.__init__ = init
+sys.exit(app.main(["--vault", sys.argv[1]]))
+"""
+
+
+class Signals(WindowTestCase):
+    """The whole program, ended from outside."""
+
+    def test_signal_during_a_restore(self):
+        """No readable temporary file may stay behind."""
+        self.create()
+        vault = self.open_it()
+        vault.upload(self.write_file(self.root / "big", bytes(60_000_000)))
+        for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            out = self.root / f"out{number}"
+            with self.subTest(number=number):
+                proc = subprocess.Popen(
+                    [
+                        sys.executable, "-B", "-c", DRIVER,
+                        str(self.vault_dir), self.passphrase, str(out),
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    cwd=Path(__file__).parents[1],
+                    env={**os.environ, "RCLONE_BWLIMIT": "20M"},
+                )
+                self.addCleanup(proc.stdout.close)
+                self.addCleanup(proc.stderr.close)
+                self.addCleanup(proc.wait)
+                self.addCleanup(proc.kill)
+                self.assertEqual(proc.stdout.readline(), b"restoring\n")
+                time.sleep(0.8)
+                self.assertIsNone(proc.poll())
+                proc.send_signal(number)
+                self.assertEqual(proc.wait(timeout=10), 0)
+                self.assertEqual(proc.stderr.read(), b"")
+                left = [p for p in out.rglob("*") if p.is_file()]
+                self.assertEqual(left, [])
+                self.assertEqual(
+                    os.listdir(self.vault_dir / "work"), []
+                )
+
+    def test_signal_while_old_files_are_deleted(self):
+        """The new version is safe, so the program ends soon."""
+        window = self.unlocked()
+        source = self.root / "many"
+        for number in range(30):
+            self.write_file(source / str(number), b"old")
+        window.vault.upload(source)
+        window.refresh()
+        self.wait(lambda: window.entries and window.task is None)
+        for number in range(30):
+            self.write_file(source / str(number), b"newer")
+        real = Remote.delete
+
+        def slow_delete(remote, name):
+            time.sleep(0.3)
+            real(remote, name)
+
+        with patch.object(Remote, "delete", slow_delete):
+            self.start_upload(window, source)
+            task = window.task
+            self.wait(lambda: task.control.deleting, 40)
+            start = time.monotonic()
+            window.quit()
+            self.wait(lambda: not window.isVisible())
+            self.assertLess(time.monotonic() - start, 2)
+        report = self.open_it().restore(self.root / "out")
+        self.assertEqual(len(report.done), 30)
+        self.assertEqual(
+            (self.root / "out" / "many" / "7").read_bytes(), b"newer"
+        )
+
+    def test_second_signal_ends_the_clean_up(self):
+        window = self.unlocked()
+        source = self.root / "many"
+        for number in range(30):
+            self.write_file(source / str(number), b"x")
+        real = Remote.delete
+
+        def slow_delete(remote, name):
+            time.sleep(0.3)
+            real(remote, name)
+
+        with patch.object(Remote, "delete", slow_delete):
+            self.start_upload(window, source)
+            task = window.task
+            self.wait(
+                lambda: task.latest is not None
+                and task.latest.files_done >= 20,
+                40,
+            )
+            window.quit()
+            self.wait(lambda: task.control.deleting)
+            start = time.monotonic()
+            window.quit()
+            self.wait(lambda: not window.isVisible())
+            self.assertLess(time.monotonic() - start, 2)
+        self.assertEqual(self.open_it().list_files(), [])
+
+    def test_signal_while_a_failed_vault_is_removed(self):
+        """The first index must go, or the place cannot be used again."""
+        window = self.window()
+        window.show_setup(False)
+        self.fill_setup(window)
+        started = self.root / "started"
+        slow = self.write_file(
+            self.root / "bin" / "rclone",
+            (
+                '#!/bin/sh\n'
+                'case " $* " in *" deletefile "*)\n'
+                f'  : > "{started}"; sleep 1;;\n'
+                'esac\n'
+                f'exec "{shutil.which("rclone")}" "$@"\n'
+            ).encode(),
+        )
+        slow.chmod(0o755)
+        path = f"{slow.parent}:{os.environ['PATH']}"
+        with (
+            patch.dict(os.environ, {"PATH": path}),
+            patch.object(
+                vault_module,
+                "_verify_uploaded",
+                side_effect=RemoteError("gone"),
+            ),
+        ):
+            self.press(window, "okButton")
+            self.wait(started.exists)
+            window.quit()
+            self.wait(lambda: not window.isVisible())
+        self.assertFalse(self.vault_dir.exists())
+        left = [p for p in self.cloud_dir.rglob("*") if p.is_file()]
+        self.assertEqual(left, [])
+
+    def test_quit_before_the_program_runs(self):
+        window = self.window()
+        window.quit()
+        self.assertTrue(window.isVisible())
+        self.wait(lambda: not window.isVisible(), 2)
+
+    def test_signal_while_nothing_happens(self):
+        proc = subprocess.Popen(
+            [
+                sys.executable, "-B", "-m", "cloudvault.gui",
+                "--vault", str(self.vault_dir),
+            ],
+            cwd=Path(__file__).parents[1],
+            stderr=subprocess.DEVNULL,
+        )
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        time.sleep(1.5)
+        self.assertIsNone(proc.poll())
+        proc.send_signal(signal.SIGTERM)
+        self.assertEqual(proc.wait(timeout=2), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
