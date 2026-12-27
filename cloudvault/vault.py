@@ -28,7 +28,9 @@ from cloudvault.container import (
     encrypt_file_observed,
     max_encrypted_size,
 )
+from cloudvault.control import Control
 from cloudvault.errors import (
+    CancelledError,
     FormatError,
     RemoteError,
     RemoteNotFoundError,
@@ -121,11 +123,15 @@ class Vault:
             self.vault_id = vault_id_value
         self.warnings: list[str] = []
 
-    def list_files(self) -> list[IndexEntry]:
+    def list_files(
+        self, *, control: Control | None = None
+    ) -> list[IndexEntry]:
         """Return the stored files, sorted by path."""
-        with self._locked():
+        with self._locked(control) as ctl:
+            ctl.step("reading")
             index = self._read_newest_index().index
             self._warn_broken_objects(index)
+            ctl.commit()
             return sorted(index.files.values(), key=lambda e: e.path)
 
     def upload(
@@ -134,10 +140,11 @@ class Vault:
         *,
         stored_as: str | None = None,
         again: bool = False,
+        control: Control | None = None,
     ) -> Report:
         """Encrypt ``source`` and send it to the cloud."""
-        with self._locked():
-            return self._upload_locked(Path(source), stored_as, again)
+        with self._locked(control) as ctl:
+            return self._upload_locked(Path(source), stored_as, again, ctl)
 
     def restore(
         self,
@@ -145,34 +152,65 @@ class Vault:
         *,
         path: str | None = None,
         overwrite: bool = False,
+        control: Control | None = None,
     ) -> Report:
         """Download files from the cloud to ``destination``."""
-        with self._locked():
-            return self._restore_locked(Path(destination), path, overwrite)
+        try:
+            with self._locked(control) as ctl:
+                return self._restore_locked(
+                    Path(destination), path, overwrite, ctl
+                )
+        except CancelledError as exc:
+            if exc.report is None:
+                exc.report = Report([], [], [])
+            raise
 
     # -- locked operations -----------------------------------------------
 
     @contextlib.contextmanager
-    def _locked(self) -> Iterator[None]:
-        """Hold the vault lock and empty ``work/`` for one operation."""
+    def _locked(
+        self, control: Control | None = None
+    ) -> Iterator[Control]:
+        """Hold the vault lock and empty ``work/`` for one operation.
+
+        Gives ``control``, or one that nobody can cancel if it is None.
+        """
+        ctl = control if control is not None else Control()
+        ctl.begin()
         lock_path = self.folder / "lock"
-        fd = os.open(
-            lock_path,
-            os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
-            0o600,
-        )
+        fd: int | None = None
         try:
+            fd = os.open(
+                lock_path,
+                os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
+                0o600,
+            )
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
                 raise VaultStateError(
                     "the vault is in use by another command"
                 ) from exc
-            self._empty_work(self.folder / "work")
-            self.warnings = []
-            yield
+            # Only the holder of the lock may touch ``remote.control``.
+            self.remote.control = control
+            try:
+                self._empty_work(self.folder / "work")
+                self.warnings = []
+                yield ctl
+            finally:
+                self.remote.control = None
+        except CancelledError:
+            raise
+        except Exception as exc:
+            # ``cancel`` said yes, so the vault was not changed. A call
+            # that failed just before the cancel was noticed is no news.
+            if ctl.close():
+                raise CancelledError("cancelled") from exc
+            raise
         finally:
-            os.close(fd)
+            if fd is not None:
+                os.close(fd)
+            ctl.end()
 
     @staticmethod
     def _empty_work(work: Path) -> None:
@@ -191,9 +229,14 @@ class Vault:
                 os.unlink(entry.path)
 
     def _upload_locked(
-        self, source: Path, stored_as: str | None, again: bool = False
+        self,
+        source: Path,
+        stored_as: str | None,
+        again: bool,
+        ctl: Control,
     ) -> Report:
         """Upload inside the lock."""
+        ctl.step("reading")
         source = _resolve(source)
         newest = self._read_newest_index()
         index = newest.index
@@ -248,7 +291,9 @@ class Vault:
             source, self.remote.local_path
         ):
             raise ValueError("source is inside the cloud target")
-        candidates, skipped, failed = self._walk(source, source_info, base)
+        candidates, skipped, failed = self._walk(
+            source, source_info, base, ctl
+        )
         parent_paths: set[str] = set()
         for existing in index.files:
             prefix = ""
@@ -282,6 +327,14 @@ class Vault:
                     )
                 )
         candidates = kept
+        planned_sizes: list[int] = []
+        for src_path, _stored in candidates:
+            ctl.check()
+            try:
+                planned_sizes.append(os.lstat(src_path).st_size)
+            except OSError:
+                planned_sizes.append(0)
+        ctl.plan(len(candidates), sum(planned_sizes))
         try:
             record = _read_record(self.folder / _RECORD_NAME)
         except (VaultStateError, OSError, MemoryError) as exc:
@@ -298,12 +351,16 @@ class Vault:
         new_rows: dict[str, tuple[int, int, int, int]] = {}
         sent_ids: list[str] = []
         sending_index = False
+        local_index: Path | None = None
         try:
             for counter, (src_path, stored) in enumerate(candidates):
+                planned = planned_sizes[counter]
+                ctl.start_file(stored, planned)
                 if not again and _is_unchanged(
                     src_path, index.files.get(stored), broken, record
                 ):
                     unchanged.append(stored)
+                    ctl.finish_file()
                     continue
                 local = work / f"enc-{counter}.cvlt"
                 while os.path.lexists(local):
@@ -311,10 +368,21 @@ class Vault:
                     local = work / f"enc-{counter}.cvlt"
                 try:
                     started_ns = time.time_ns()
+                    ctl.step("encrypting", planned)
                     meta, observed = encrypt_file_observed(
-                        src_path, local, self.master_key, stored
+                        src_path,
+                        local,
+                        self.master_key,
+                        stored,
+                        on_bytes=ctl.advance,
                     )
                     new_id = file_id(local)
+                except CancelledError:
+                    try:
+                        os.unlink(local)
+                    except OSError:
+                        pass
+                    raise
                 except (
                     SourceChangedError,
                     UnsafePathError,
@@ -327,9 +395,11 @@ class Vault:
                     except OSError:
                         pass
                     failed.append((stored, _reason(exc)))
+                    ctl.finish_file()
                     continue
                 sent_ids.append(new_id)
                 try:
+                    ctl.step("sending", os.stat(local).st_size)
                     self.remote.upload(
                         local, f"objects/{new_id}.cvlt"
                     )
@@ -339,6 +409,7 @@ class Vault:
                     except OSError:
                         pass
                     raise
+                ctl.finish_file()
                 row = _record_row(observed, started_ns)
                 if row is not None:
                     new_rows[new_id] = row
@@ -355,6 +426,7 @@ class Vault:
                 done.append(stored)
             if not done:
                 self._add_broken_warnings(broken_paths, done)
+                ctl.commit()
                 return Report(done, skipped, failed, unchanged)
             names = self.remote.names("index")
             now = _parse_index_names(names)
@@ -383,6 +455,8 @@ class Vault:
             new_id = write_index(
                 new_index, local_index, self.master_key, work
             )
+            ctl.commit()
+            ctl.step("finishing")
             state_before = _read_state(self.folder / "state.json")
             unfinished_with_new: list[list[Any]] = [
                 [pair[0], pair[1]]
@@ -442,38 +516,84 @@ class Vault:
                     "the record of uploaded files could not be saved: "
                     + _reason(exc)
                 )
-            self._cleanup_after_upload(index, new_index, done)
+            self._cleanup_after_upload(index, new_index, done, ctl)
             self._add_broken_warnings(broken_paths, done)
         except BaseException:
-            if not sending_index:
-                failures = 0
-                for oid in sent_ids:
+            try:
+                ctl.clean_up()
+            finally:
+                if local_index is not None:
                     try:
-                        self.remote.delete(f"objects/{oid}.cvlt")
-                    except RemoteError:
-                        failures += 1
-                        if failures >= 3:
-                            break
-                    else:
-                        failures = 0
+                        os.unlink(local_index)
+                    except OSError:
+                        pass
+                if not sending_index:
+                    self._delete_sent(sent_ids, ctl)
             raise
         return Report(done, skipped, failed, unchanged)
 
+    def _delete_sent(self, object_ids: list[str], ctl: Control) -> None:
+        """Delete the objects of an upload that did not finish."""
+        names = [f"objects/{object_id}.cvlt" for object_id in object_ids]
+        left, _reason_text = self._delete_all(names, ctl)
+        if left:
+            self.warnings.append(
+                f"up to {left} encrypted files of this upload are left in "
+                "the cloud; they take space but do no harm"
+            )
+
+    def _delete_all(
+        self, names: list[str], ctl: Control
+    ) -> tuple[int, str]:
+        """Delete files in the cloud; give up after three failures.
+
+        Returns how many may be left, and the reason of the last failure.
+        """
+        deleted = 0
+        failures = 0
+        left = 0
+        reason = "skipped"
+        for position, name in enumerate(names):
+            ctl.cleaned(deleted, len(names))
+            if ctl.clean_up_skipped or failures >= 3:
+                left += len(names) - position
+                break
+            try:
+                self.remote.delete(name)
+            except RemoteError as exc:
+                left += 1
+                failures += 1
+                reason = _reason(exc)
+            else:
+                deleted += 1
+                failures = 0
+        ctl.cleaned(deleted, len(names))
+        return left, reason
+
     def _cleanup_after_upload(
-        self, old_index: Index, new_index: Index, done: list[str]
+        self,
+        old_index: Index,
+        new_index: Index,
+        done: list[str],
+        ctl: Control,
     ) -> None:
         """Delete replaced objects and old indexes, warning on errors."""
+        ctl.start_deleting()
         new_objects = {e.object_id for e in new_index.files.values()}
+        replaced = []
         for stored in done:
             old = old_index.files.get(stored)
             if old is not None and old.object_id not in new_objects:
-                try:
-                    self.remote.delete(f"objects/{old.object_id}.cvlt")
-                except RemoteError as exc:
-                    self.warnings.append(
-                        f"failed to delete replaced object "
-                        f"{old.object_id}: {_reason(exc)}"
-                    )
+                replaced.append(f"objects/{old.object_id}.cvlt")
+        left, reason = self._delete_all(replaced, ctl)
+        if left:
+            self.warnings.append(
+                f"failed to delete up to {left} replaced files in the "
+                f"cloud; they take space but do no harm: {reason}"
+            )
+        if left or ctl.clean_up_skipped:
+            # The next upload deletes the old indexes too.
+            return
         try:
             names = self.remote.names("index")
         except RemoteError as exc:
@@ -481,26 +601,27 @@ class Vault:
                 f"failed to list indexes for clean-up: {_reason(exc)}"
             )
             return
-        for number in sorted(_parse_index_names(names)):
-            if (
-                number < new_index.generation
-                and number != old_index.generation
-            ):
-                try:
-                    self.remote.delete(f"index/{number:012d}.cvlt")
-                except RemoteError as exc:
-                    self.warnings.append(
-                        f"failed to delete old index {number:012d}: "
-                        f"{_reason(exc)}"
-                    )
+        old_names = [
+            f"index/{number:012d}.cvlt"
+            for number in sorted(_parse_index_names(names))
+            if number < new_index.generation
+            and number != old_index.generation
+        ]
+        left, reason = self._delete_all(old_names, ctl)
+        if left:
+            self.warnings.append(
+                f"failed to delete up to {left} old indexes: {reason}"
+            )
 
     def _restore_locked(
         self,
         destination: Path,
         path: str | None,
         overwrite: bool,
+        ctl: Control,
     ) -> Report:
         """Restore inside the lock."""
+        ctl.step("reading")
         destination = _resolve(destination)
         if _inside(destination, self.folder):
             raise ValueError("destination is inside the vault folder")
@@ -533,58 +654,87 @@ class Vault:
         protected = [self.folder]
         if self.remote.local_path is not None:
             protected.append(self.remote.local_path)
+        ctl.plan(len(selected), sum(e.size for e in selected))
         remote_errors = 0
-        for position, entry in enumerate(selected):
-            target = destination / Path(*entry.path.split("/"))
-            try:
-                folders = _ensure_restore_dirs(
-                    destination, entry.path, protected
-                )
-                uncleaned = [f for f in folders if f not in cleaned]
-                if uncleaned:
-                    _clean_stale_temps(uncleaned)
-                    cleaned.update(uncleaned)
-                if not overwrite and os.path.lexists(target):
-                    raise FileExistsError(f"target exists: {target}")
-                with _downloaded(
-                    self.remote,
-                    f"objects/{entry.object_id}.cvlt",
-                    work,
-                    max_encrypted_size(entry.size),
-                ) as local:
-                    if file_id(local) != entry.object_id:
-                        raise TamperedError("downloaded file id mismatch")
-                    decrypt_file(
-                        local,
-                        target,
-                        self.master_key,
-                        overwrite=overwrite,
-                        expected_path=entry.path,
+        try:
+            for position, entry in enumerate(selected):
+                ctl.start_file(entry.path, entry.size)
+                target = destination / Path(*entry.path.split("/"))
+                try:
+                    ctl.step(
+                        "downloading",
+                        encrypted_size(
+                            entry.path, entry.size, entry.mtime_ns
+                        ),
                     )
-            except RemoteNotFoundError as exc:
-                failed.append((entry.path, _reason(exc)))
-                remote_errors = 0
-            except RemoteError as exc:
-                failed.append((entry.path, _reason(exc)))
-                remote_errors += 1
-                if remote_errors >= 3:
-                    for remaining in selected[position + 1:]:
-                        failed.append(
-                            (
-                                remaining.path,
-                                "not tried after repeated errors",
+                    folders = _ensure_restore_dirs(
+                        destination, entry.path, protected
+                    )
+                    uncleaned = [f for f in folders if f not in cleaned]
+                    if uncleaned:
+                        _clean_stale_temps(uncleaned)
+                        cleaned.update(uncleaned)
+                    if not overwrite and os.path.lexists(target):
+                        raise FileExistsError(f"target exists: {target}")
+                    with _downloaded(
+                        self.remote,
+                        f"objects/{entry.object_id}.cvlt",
+                        work,
+                        max_encrypted_size(entry.size),
+                    ) as local:
+                        if file_id(local) != entry.object_id:
+                            raise TamperedError(
+                                "downloaded file id mismatch"
                             )
+                        ctl.step("decrypting", entry.size)
+                        decrypt_file(
+                            local,
+                            target,
+                            self.master_key,
+                            overwrite=overwrite,
+                            expected_path=entry.path,
+                            on_bytes=ctl.advance,
                         )
-                    break
-            except VaultError as exc:
-                failed.append((entry.path, _reason(exc)))
-                remote_errors = 0
-            except OSError as exc:
-                failed.append((entry.path, _reason(exc)))
-                remote_errors = 0
-            else:
-                done.append(entry.path)
-                remote_errors = 0
+                except RemoteNotFoundError as exc:
+                    failed.append((entry.path, _reason(exc)))
+                    remote_errors = 0
+                    ctl.finish_file()
+                except RemoteError as exc:
+                    failed.append((entry.path, _reason(exc)))
+                    remote_errors += 1
+                    ctl.finish_file()
+                    if remote_errors >= 3:
+                        for remaining in selected[position + 1:]:
+                            ctl.start_file(remaining.path, remaining.size)
+                            failed.append(
+                                (
+                                    remaining.path,
+                                    "not tried after repeated errors",
+                                )
+                            )
+                            ctl.finish_file()
+                        break
+                except VaultError as exc:
+                    failed.append((entry.path, _reason(exc)))
+                    remote_errors = 0
+                    ctl.finish_file()
+                except OSError as exc:
+                    failed.append((entry.path, _reason(exc)))
+                    remote_errors = 0
+                    ctl.finish_file()
+                else:
+                    done.append(entry.path)
+                    remote_errors = 0
+                    ctl.finish_file()
+            ctl.commit()
+        except Exception as exc:
+            if not ctl.close():
+                raise
+            cancelled = CancelledError("cancelled")
+            cancelled.report = Report(done, [], failed)
+            if isinstance(exc, CancelledError):
+                raise cancelled from None
+            raise cancelled from exc
         return Report(done, [], failed)
 
     # -- walking ---------------------------------------------------------
@@ -594,6 +744,7 @@ class Vault:
         source: Path,
         source_info: Any,
         base: str,
+        ctl: Control,
     ) -> tuple[
         list[tuple[Path, str]],
         list[tuple[str, str]],
@@ -624,6 +775,7 @@ class Vault:
             (source, base, iter(root_entries))
         ]
         while stack:
+            ctl.check()
             _dir, prefix, entries = stack[-1]
             try:
                 entry = next(entries)

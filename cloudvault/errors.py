@@ -4,6 +4,17 @@ Messages never contain keys, passphrases or recovery codes.
 """
 
 
+class CancelledError(Exception):
+    """The operation was cancelled.
+
+    Deliberately not a ``VaultError`` or ``OSError``, so it is never
+    mistaken for a single failed file. ``report`` is set by restore
+    when a cancelled restore leaves behind a partial result.
+    """
+
+    report = None
+
+
 class VaultError(Exception):
     """Base class for all CloudVault errors."""
 

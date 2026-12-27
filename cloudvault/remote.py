@@ -2,15 +2,28 @@
 
 import json
 import os
+import select
 import subprocess
 import tempfile
+import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from cloudvault._files import write_all
+from cloudvault.control import Control
 from cloudvault.errors import RemoteError, RemoteNotFoundError, TamperedError
 
 _NOT_FOUND_CODES = frozenset({3, 4})
+_STATS_OPTIONS = [
+    "--use-json-log",
+    "--stats",
+    "200ms",
+    "--stats-log-level",
+    "NOTICE",
+]
+_MAX_ERROR_BYTES = 64 * 1024
+_MAX_MESSAGE_LENGTH = 500
+_CLEAN_UP_CALL_SECONDS = 20
 
 
 class Remote:
@@ -33,23 +46,57 @@ class Remote:
         else:
             self.local_path = None
             self.target = target
+        self.control: Control | None = None
 
     def upload(self, local: Path, name: str) -> None:
         """Upload ``local`` to ``name`` and verify its size there."""
         local = Path(local)
         expected = os.stat(local).st_size
-        result = self._run(
-            "copyto", ["--ignore-times"], [str(local), self._address(name)]
-        )
-        if result.returncode in _NOT_FOUND_CODES:
-            raise RemoteError(
-                self._failure_message(
-                    "copyto", result.returncode, result.stderr
-                )
+        if self.control is not None:
+            self._upload_controlled(local, name, expected, self.control)
+        else:
+            result = self._run(
+                "copyto",
+                ["--ignore-times"],
+                [str(local), self._address(name)],
             )
+            if result.returncode in _NOT_FOUND_CODES:
+                raise RemoteError(
+                    self._failure_message(
+                        "copyto", result.returncode, result.stderr
+                    )
+                )
         actual = self.size(name)
         if actual != expected:
             raise RemoteError("uploaded file has the wrong size")
+
+    def _upload_controlled(
+        self, local: Path, name: str, expected: int, control: Control
+    ) -> None:
+        """Run ``copyto`` and report the bytes sent to ``control``."""
+
+        def report(line: bytes) -> bool:
+            """Report a line of statistics; return whether it was one."""
+            sent = _sent_bytes(line)
+            if sent is None:
+                return False
+            control.advance(min(max(sent, 0), expected))
+            return True
+
+        returncode, errors = _watch(
+            self._command(
+                "copyto",
+                ["--ignore-times", *_STATS_OPTIONS],
+                [str(local), self._address(name)],
+            ),
+            control,
+            on_output=lambda chunk: None,
+            on_error_line=report,
+        )
+        if returncode != 0:
+            raise RemoteError(
+                self._failure_message("copyto", returncode, errors)
+            )
 
     def size(self, name: str) -> int | None:
         """Return the size of ``name``, or ``None`` if it does not exist."""
@@ -83,6 +130,26 @@ class Remote:
             os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
             0o600,
         )
+        succeeded = False
+        try:
+            if self.control is None:
+                self._cat(name, fd, max_size)
+            else:
+                self._cat_controlled(name, fd, max_size, self.control)
+            succeeded = True
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            if not succeeded:
+                try:
+                    os.unlink(local)
+                except OSError:
+                    pass
+
+    def _cat(self, name: str, fd: int, max_size: int) -> None:
+        """Write the content of ``name`` to ``fd``."""
         proc = None
         stderr_file = None
         succeeded = False
@@ -103,28 +170,9 @@ class Remote:
                 if not chunk:
                     break
                 total += len(chunk)
-                if total > max_size:
-                    raise TamperedError(
-                        "the file in the cloud is larger than expected"
-                    )
+                _check_download_size(total, max_size)
                 write_all(fd, chunk)
-            returncode = proc.wait()
-            if returncode in _NOT_FOUND_CODES:
-                raise RemoteNotFoundError(
-                    self._failure_message(
-                        "cat",
-                        returncode,
-                        _stderr_bytes(stderr_file),
-                    )
-                )
-            if returncode != 0:
-                raise RemoteError(
-                    self._failure_message(
-                        "cat",
-                        returncode,
-                        _stderr_bytes(stderr_file),
-                    )
-                )
+            self._check_cat(proc.wait(), _stderr_bytes(stderr_file))
             succeeded = True
         finally:
             if not succeeded and proc is not None:
@@ -147,15 +195,36 @@ class Remote:
                     stderr_file.close()
                 except Exception:
                     pass
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-            if not succeeded:
-                try:
-                    os.unlink(local)
-                except OSError:
-                    pass
+
+    def _cat_controlled(
+        self, name: str, fd: int, max_size: int, control: Control
+    ) -> None:
+        """Like ``_cat``, with progress and Cancel."""
+        total = 0
+
+        def store(chunk: bytes) -> None:
+            """Write one piece of the content."""
+            nonlocal total
+            total += len(chunk)
+            _check_download_size(total, max_size)
+            write_all(fd, chunk)
+            control.advance(total)
+
+        returncode, errors = _watch(
+            self._command("cat", [], [self._address(name)]),
+            control,
+            on_output=store,
+        )
+        self._check_cat(returncode, errors)
+
+    def _check_cat(self, returncode: int, stderr: bytes) -> None:
+        """Raise the error that belongs to the exit code of ``cat``."""
+        if returncode == 0:
+            return
+        message = self._failure_message("cat", returncode, stderr)
+        if returncode in _NOT_FOUND_CODES:
+            raise RemoteNotFoundError(message)
+        raise RemoteError(message)
 
     def delete(self, name: str) -> None:
         """Delete ``name``; not finding it is fine."""
@@ -259,14 +328,24 @@ class Remote:
         self, subcommand: str, options: list[str], args: list[str]
     ) -> subprocess.CompletedProcess[bytes]:
         """Run rclone, raising ``RemoteError`` for unexpected failures."""
-        try:
-            result = subprocess.run(
-                self._command(subcommand, options, args),
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
+        if self.control is None:
+            try:
+                result = subprocess.run(
+                    self._command(subcommand, options, args),
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                )
+            except FileNotFoundError as exc:
+                raise RemoteError("rclone is not installed") from exc
+        else:
+            command = self._command(subcommand, options, args)
+            output: list[bytes] = []
+            returncode, errors = _watch(
+                command, self.control, on_output=output.append
             )
-        except FileNotFoundError as exc:
-            raise RemoteError("rclone is not installed") from exc
+            result = subprocess.CompletedProcess(
+                command, returncode, b"".join(output), errors
+            )
         if result.returncode not in (0, *_NOT_FOUND_CODES):
             raise RemoteError(
                 self._failure_message(
@@ -281,11 +360,176 @@ class Remote:
     ) -> str:
         """Build an error message from a failed rclone run."""
         message = f"rclone {subcommand} failed with exit code {returncode}"
-        decoded = stderr.decode("utf-8", errors="replace")
-        for line in reversed(decoded.splitlines()):
-            if line.strip():
-                return f"{message}: {line.strip()}"
+        last = last_error = ""
+        for line in stderr.decode("utf-8", errors="replace").splitlines():
+            text, is_error = _log_text(line)
+            last = text or last
+            if is_error:
+                last_error = text or last_error
+        text = last_error or last
+        return _shorten(f"{message}: {text}") if text else message
+
+
+def _log_text(line: str) -> tuple[str, bool]:
+    """Return the text of a line of rclone, and if it is a JSON error.
+
+    Lines are plain, or JSON with ``--use-json-log``. Statistics and
+    JSON that was cut off have no text.
+    """
+    line = line.strip()
+    if not line.startswith("{"):
+        return line, False
+    try:
+        data = json.loads(line)
+    except (ValueError, RecursionError):
+        return "", False
+    if "stats" in data or not isinstance(data.get("msg"), str):
+        return "", False
+    is_error = data.get("level") in ("error", "critical", "fatal")
+    return " ".join(data["msg"].split()), is_error
+
+
+def _watch(
+    command: list[str],
+    control: Control,
+    on_output: Callable[[bytes], None],
+    on_error_line: Callable[[bytes], bool] | None = None,
+) -> tuple[int, bytes]:
+    """Run ``command`` so that a cancel is noticed within 0.1 seconds.
+
+    ``on_output`` gets the output in pieces. ``on_error_line`` gets each
+    complete line of the error output and returns whether it is used up.
+    Returns the exit code and the end of the remaining error output.
+    After any exception the process no longer runs.
+    """
+    control.check()
+    try:
+        proc = subprocess.Popen(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+    except FileNotFoundError as exc:
+        raise RemoteError("rclone is not installed") from exc
+    started = time.monotonic()
+    errors = _ErrorOutput(on_error_line)
+
+    def check() -> None:
+        """Stop for a cancel, or if a call of the clean-up hangs."""
+        control.check()
+        if control.deleting and (
+            control.clean_up_skipped
+            or time.monotonic() - started > _CLEAN_UP_CALL_SECONDS
+        ):
+            raise RemoteError("rclone took too long")
+
+    try:
+        sinks = {
+            proc.stdout.fileno(): on_output,
+            proc.stderr.fileno(): errors.feed,
+        }
+        poller = select.poll()
+        for fd in sinks:
+            poller.register(fd, select.POLLIN)
+        while sinks:
+            # Another process may keep the pipes open. Once rclone has
+            # ended, all it wrote is there, so nothing more is awaited.
+            ended = proc.poll() is not None
+            ready = poller.poll(0 if ended else 100)
+            if ended and not ready:
+                break
+            for fd, _event in ready:
+                chunk = os.read(fd, 1024 * 1024)
+                if chunk:
+                    sinks[fd](chunk)
+                else:
+                    poller.unregister(fd)
+                    del sinks[fd]
+            check()
+        while not _ended(proc, 0.1):
+            check()
+    except BaseException:
+        _stop(proc)
+        raise
+    proc.stdout.close()
+    proc.stderr.close()
+    return proc.returncode, errors.rest()
+
+
+class _ErrorOutput:
+    """The error output of rclone, with a limited use of memory."""
+
+    def __init__(self, on_line: Callable[[bytes], bool] | None) -> None:
+        """Keep the lines for which ``on_line`` returns false."""
+        self._on_line = on_line
+        self._kept = bytearray()
+        self._line = b""
+
+    def feed(self, chunk: bytes) -> None:
+        """Take the next piece."""
+        *lines, self._line = (self._line + chunk).split(b"\n")
+        for line in lines:
+            if self._on_line is None or not self._on_line(line):
+                self._kept += line[-_MAX_ERROR_BYTES:] + b"\n"
+                # Not after each line: many short ones would be slow.
+                if len(self._kept) > 4 * _MAX_ERROR_BYTES:
+                    del self._kept[:-_MAX_ERROR_BYTES]
+        self._line = self._line[-_MAX_ERROR_BYTES:]
+
+    def rest(self) -> bytes:
+        """Return the end of what was kept."""
+        return (bytes(self._kept) + self._line)[-_MAX_ERROR_BYTES:]
+
+
+def _sent_bytes(line: bytes) -> int | None:
+    """Return the bytes sent from a line of statistics, else ``None``."""
+    try:
+        data = json.loads(line)
+    except (ValueError, RecursionError):
+        return None
+    stats = data.get("stats") if isinstance(data, dict) else None
+    sent = stats.get("bytes") if isinstance(stats, dict) else None
+    return sent if _is_int(sent) else None
+
+
+def _ended(proc: subprocess.Popen, seconds: float) -> bool:
+    """Wait for ``proc``; return whether it ended.
+
+    The exception for a timeout holds the whole command, so it must not
+    become the context of another exception.
+    """
+    try:
+        proc.wait(timeout=seconds)
+    except subprocess.TimeoutExpired:
+        return False
+    return True
+
+
+def _stop(proc: subprocess.Popen) -> None:
+    """Stop ``proc``: politely, and by force after 5 seconds."""
+    try:
+        proc.terminate()
+        _ended(proc, 5)
+    finally:
+        # Also after a second Ctrl-C while waiting.
+        proc.kill()
+        proc.wait()
+        proc.stdout.close()
+        proc.stderr.close()
+
+
+def _check_download_size(total: int, max_size: int) -> None:
+    """Refuse a download with more than ``max_size`` bytes."""
+    if total > max_size:
+        raise TamperedError("the file in the cloud is larger than expected")
+
+
+def _shorten(message: str) -> str:
+    """Limit the length of a message that has text from rclone."""
+    if len(message) <= _MAX_MESSAGE_LENGTH:
         return message
+    return message[: _MAX_MESSAGE_LENGTH - 3] + "..."
 
 
 def _stderr_bytes(stderr_file) -> bytes:

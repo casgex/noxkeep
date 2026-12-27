@@ -96,6 +96,7 @@ API:
 - `RemoteError(VaultError)`: rclone is missing, failed, or did not do what it reported.
 - `RemoteNotFoundError(RemoteError)`: the requested file does not exist in the cloud.
 - `VaultStateError(VaultError)`: the vault folder is missing, incomplete, damaged, already exists or is in use, or the vault was changed by another computer.
+- `CancelledError(Exception)`: the user cancelled. Not a `VaultError`, so it is never taken for the failure of one file. `report` is a `Report` of the files already restored, only for a restore, else `None`.
 
 ### Layout
 
@@ -123,8 +124,8 @@ The key file, `config.json`, `state.json` and `uploaded.json` are never sent.
 
 - `Remote(target: str)`. `target` is an rclone target such as `gdrive:backup` or a local folder. Empty, containing NUL or starting with "-" is a `ValueError`. A target that starts with `:local` is a `ValueError` that asks for the plain path. A target that starts with "/" or contains no ":" is a local folder and is made absolute with `os.path.abspath`; the attribute `local_path` is then that `Path`, otherwise `None`. The attribute `target` is the resulting string.
 - Address of a name: the target, then "/" unless the target already ends with "/" or ":", then the name.
-- rclone is started with `subprocess.run` and a list of arguments, never through a shell: `["rclone", <subcommand>, "--ask-password=false", "--progress=false", <options>, "--", <arguments>]`, stdin is `DEVNULL`, output captured. The environment is passed on unchanged, so the user's rclone settings apply. A missing program gives `RemoteError("rclone is not installed")`.
-- Exit code 3 or 4 means "not found". Every other code except 0 is a `RemoteError` whose message has the subcommand, the exit code and the last non-empty line of the error output (decoded with `errors="replace"`). A failure is never read as "empty" or "not found".
+- rclone is started with a list of arguments, never through a shell: `["rclone", <subcommand>, "--ask-password=false", "--progress=false", <options>, "--", <arguments>]`, stdin is `DEVNULL`, output captured. The environment is passed on unchanged, so the user's rclone settings apply. A missing program gives `RemoteError("rclone is not installed")`.
+- Exit code 3 or 4 means "not found". Every other code except 0 is a `RemoteError` whose message has the subcommand, the exit code and the last non-empty line of the error output (decoded with `errors="replace"`), at most 500 characters. A failure is never read as "empty" or "not found".
 - `upload(local: Path, name: str) -> None`: `copyto --ignore-times` (without it rclone may skip a file that has the same size). Exit codes 3 and 4 are a plain `RemoteError` here. Afterwards `size(name)` must equal the local size, else `RemoteError`: rclone settings such as a dry run or a filter can make it report success without sending anything.
 - `size(name: str) -> int | None`: `lsjson --stat`; `None` if not found. Output that is not a JSON object with an integer `Size` of 0 or more and `IsDir` false is a `RemoteError`.
 - `download(name: str, local: Path, max_size: int) -> None`: `cat`, started with `subprocess.Popen`; its output is written to `local`, which is made with O_EXCL | O_NOFOLLOW and mode 0600 (`FileExistsError` if it exists). Not found gives `RemoteNotFoundError`. More than `max_size` bytes: rclone is stopped, `TamperedError`. After any error or interruption rclone no longer runs and `local` is removed. So the provider can neither fill the disk nor put a folder or a link in place of a file.
@@ -132,6 +133,7 @@ The key file, `config.json`, `state.json` and `uploaded.json` are never sent.
 - `names(folder: str) -> list[str]`: `lsf --files-only`, the names directly in that folder, sorted; a missing folder gives `[]`.
 - `sizes(folder: str) -> dict[str, int]`: `lsjson --files-only`, the size of every file directly in that folder; a missing folder gives `{}`. -1 means unknown, also when a name occurs twice with different sizes (Google Drive allows this). Other output than expected is a `RemoteError`.
 - `is_empty() -> bool`: `lsf` of the target itself gives no output or "not found", or lists nothing but the folders `index` and `objects`, and both are empty (a failed `init` can leave these behind).
+- `control`: the `Control` of the running operation, or `None`. See "Progress and Cancel".
 
 ### Index (`cloudvault/index.py`)
 
@@ -156,6 +158,7 @@ The key file, `config.json`, `state.json` and `uploaded.json` are never sent.
 - `Vault.restore(destination: Path, *, path: str | None = None, overwrite: bool = False) -> Report`
 - `Report(done: list[str], skipped: list[tuple[str, str]], failed: list[tuple[str, str]], unchanged: list[str])`: dataclass; stored paths in `done` and `unchanged`, (path, reason) in the others.
 - `Vault.warnings: list[str]`: filled by the operations.
+- `list_files`, `upload` and `restore` also take `control: Control | None = None`, see "Progress and Cancel".
 
 Reading the newest index:
 1. Take the names in `index/` that match 12 digits + `.cvlt`. None: `VaultStateError` (never an empty vault).
@@ -173,8 +176,8 @@ Upload:
 3. A new path that would be a folder of a path already in the vault, or the other way round (a file became a folder since the last upload), is reported as failed with the other path in the reason, and is not sent. The others go on.
 4. An unchanged file is left out, see below. Each other file: encrypt into `work/`, take its file id, remember it for step 7, send it as `objects/<file id>.cvlt`, remove it from `work/`. `SourceChangedError`, `UnsafePathError`, `ValueError` and `OSError` of one file are reported as failed and the others go on. A `RemoteError` stops the upload.
 5. If at least one file was sent: list `index/` again. If the highest number is not the same as at the start: `VaultStateError` (another computer uploaded, or the listing is wrong). The `history` of the new index is that of the old one plus the old one itself. Note the new number and index id in `unfinished`, then send the new index under the highest number + 1 (a number is never used twice, so a cut-off upload never damages the old index), download it again and compare every byte, else `RemoteError`; then write `state.json`.
-6. Only then delete the objects that were replaced, and the indexes with a lower number than the new one, except the one that was read at the start. An index with a higher number is never deleted. Errors here are warnings.
-7. If the upload stops before the new index is being sent (also after Ctrl-C), the objects already sent are deleted again, as far as possible (it gives up after three failures in a row). Once sending the index has begun, nothing is deleted, because it may have arrived.
+6. Only then delete the objects that were replaced, and the indexes with a lower number than the new one, except the one that was read at the start. An index with a higher number is never deleted. Errors here are warnings; after three failures in a row the rest is left.
+7. If the upload stops before the new index is being sent (also after Ctrl-C), the objects already sent are deleted again, as far as possible (it gives up after three failures in a row, and a warning says how many may be left; they are encrypted and no index names them). Once sending the index has begun, nothing is deleted, because it may have arrived.
 8. Files that no longer exist on this computer stay in the vault.
 9. If no file was sent, nothing is written: no new index, and the record stays as it is.
 
@@ -192,6 +195,25 @@ Restore:
 4. Download into `work/`; the file id must equal the object name, else `TamperedError` (a swapped or older version); then `decrypt_file` with `expected_path`; remove the download.
 5. Every `VaultError` and `OSError` of one file is reported as failed and the others go on. After three files in a row with a `RemoteError` other than `RemoteNotFoundError` the rest is not tried and reported as failed; the report is always returned.
 6. In every folder it writes to, leftover temporary files (name as above) are removed when they are regular files and their change time (`st_ctime`) is more than a day old: a file still being written has a recent one.
+
+### Progress and Cancel (`cloudvault/control.py`)
+
+For a program that runs an operation in a second thread, such as a window. The commands do not use it.
+
+- `Control(progress: Callable[[Progress], None] | None = None)`: for exactly one operation; using it again is a `ValueError`.
+- `Progress`: frozen dataclass with `step`, `path`, `file_done`, `file_total`, `files_done`, `files_total`, `bytes_done`, `bytes_total`. The steps are `reading`, then for each file `encrypting` and `sending`, or `downloading` and `decrypting`, then for an upload `finishing`; `cleaning up` after an upload that failed or was cancelled, with the numbers of deleted files in the cloud in `file_done` and `file_total` (at the end of `finishing` too). `bytes_done` counts the sizes of the original files, grows only while sending or downloading, and never goes back.
+- The callback runs in the thread of the operation, at most ten times a second within a step. While it blocks, neither the operation nor a cancel goes on. If it raises an `Exception`, it is not called again and the operation goes on. Any other `BaseException` ends the operation as Ctrl-C does.
+- `cancel() -> bool` can be called from any thread and only sets a flag. `True`: the operation will raise `CancelledError`, and the vault is as before. `False`: too late, the operation has passed the point of no return or has ended.
+- The point of no return of an upload is right after the new index was written to `work/`, before its number is noted in `unfinished`. The check for a cancel and the passing of this point are one step under a lock, so the answer of `cancel` is always right. A restore can be cancelled up to its end: finished files stay, the current one leaves nothing behind.
+- If another `Exception` comes up after `cancel` said `True`, `CancelledError` is raised with it as `__cause__`. A window should show a `TamperedError` found there, so that a warning about changed data is not lost.
+- Deleting files in the cloud that nobody needs, after a cancel or at the end of `finishing`, cannot be cancelled, and the vault stays locked meanwhile. But each rclone call then stops after 20 seconds and counts as a failure, and `skip_clean_up()`, from any thread, ends the deleting at once. What may be left is a warning.
+- A second operation on the same vault gets the usual `VaultStateError` and does not disturb the first.
+- While rclone runs, the flag is looked at every 0.1 seconds. rclone gets SIGTERM, so that it can remove its own unfinished file, and SIGKILL if it still runs after 5 seconds. Only rclone itself is stopped, not a program it started or one behind a wrapper script. Its error output is read while it runs, and at most 64 KiB are kept in memory. The exceptions do not hold the rclone command, because the target can contain a password.
+- With a `Control`, `copyto` also gets `--use-json-log --stats 200ms --stats-log-level NOTICE`. The numbers are only for display: success is decided by the exit code, the size check and, for the index, the comparison of every byte. If the user has set `RCLONE_LOG_FILE`, that log then receives these lines with the target and the path of `work/`, but no names of stored files.
+
+Rules for the program that uses it:
+- Until the operation has raised or returned, rclone may run and temporary files may exist, during a restore with readable content. So the thread must not be a daemon thread, and before the program ends, also on SIGTERM, SIGHUP and SIGINT, it must call `cancel()` and wait for the thread. `hold_interrupts` protects only the thread it runs in.
+- `Progress.path`, reports, warnings and error messages contain real file names, and must not be written to a log. They are raw: they can contain control characters, characters that change the reading direction, HTML and undecodable bytes. A window must escape them and show them as plain text.
 
 ### Commands (`cloudvault/cli.py`, `cloudvault/__main__.py`)
 
@@ -211,6 +233,8 @@ Restore:
 - A computer that was not used while others made more than 1000 uploads is refused too, because its version is no longer in `history`. `init --recover` into a new vault folder helps.
 - That a cloud folder and the vault folder overlap is only noticed for a plain local path, not for an rclone remote that points to a local folder (type `local` or `alias`). A vault folder inside a folder that another program synchronises sends the locked key file to that provider.
 - A new computer has no `state.json` yet, so it cannot notice that the whole vault was put back to an older state.
+- rclone sends to a name that ends with `.partial` and renames it at the end, where the cloud allows this. If rclone is killed (Ctrl-C in the commands does this), such a file can stay in `objects/`. The same can happen after a cancel if rclone runs behind a wrapper script. It is encrypted and harmless, but takes space and is never removed.
+- A target written as a connection string (`:s3,...:`) can contain a password. It is stored in `config.json` and visible in the process list. A named remote in the rclone configuration is better.
 - An upload that breaks off sends nothing: there is no partial progress. A large first upload over a bad line is better done folder by folder.
 - "Unchanged" means that the file looks the same on this computer and that the cloud lists its object with the right size. The content of the object in the cloud was not checked. `upload --again` sends everything again.
 - On other file systems than btrfs, ext4, xfs and f2fs (USB sticks with exFAT, network folders, memory) every upload sends all files again. So does the first upload of a computer without a record.

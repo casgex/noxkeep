@@ -6,7 +6,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import hashes
@@ -126,10 +126,22 @@ def encrypt_file(
 
 
 def encrypt_file_observed(
-    source: Path, target: Path, master_key: bytes, stored_path: str
+    source: Path,
+    target: Path,
+    master_key: bytes,
+    stored_path: str,
+    *,
+    on_bytes: Callable[[int], None] | None = None,
 ) -> tuple[Metadata, os.stat_result | None]:
     """Encrypt and return metadata and the initial stat, if reliable."""
-    return _encrypt(source, target, master_key, stored_path, observe=True)
+    return _encrypt(
+        source,
+        target,
+        master_key,
+        stored_path,
+        observe=True,
+        on_bytes=on_bytes,
+    )
 
 
 def _encrypt(
@@ -139,6 +151,7 @@ def _encrypt(
     stored_path: str,
     *,
     observe: bool,
+    on_bytes: Callable[[int], None] | None = None,
 ) -> tuple[Metadata, os.stat_result | None]:
     """Encrypt ``source`` to ``target``; return metadata and, when
     ``observe`` is set and the change time is reliable, its stat."""
@@ -168,7 +181,7 @@ def _encrypt(
             )
         write_all(tmp_fd, header)
         total = _write_encrypted_chunks(
-            fd, tmp_fd, content_key, header[:81], initial_size
+            fd, tmp_fd, content_key, header[:81], initial_size, on_bytes
         )
         after = os.fstat(fd)
         if (
@@ -267,6 +280,7 @@ def decrypt_file(
     *,
     overwrite: bool = False,
     expected_path: str | None = None,
+    on_bytes: Callable[[int], None] | None = None,
 ) -> Metadata:
     """Decrypt ``source`` to ``target`` and return its metadata."""
     master_key = _validate_master_key(master_key)
@@ -289,7 +303,12 @@ def decrypt_file(
                 prefix=TEMP_PREFIX, dir=os.path.realpath(target.parent)
             )
         _write_decrypted_chunks(
-            fd, tmp_fd, content_key, header_before, metadata.size
+            fd,
+            tmp_fd,
+            content_key,
+            header_before,
+            metadata.size,
+            on_bytes,
         )
         fd_to_finish = tmp_fd
         tmp_fd = None
@@ -422,6 +441,7 @@ def _write_encrypted_chunks(
     content_key: bytes,
     header_before: bytes,
     size: int,
+    on_bytes: Callable[[int], None] | None = None,
 ) -> int:
     """Encrypt exactly ``size`` bytes, padded with zeros; return bytes read.
 
@@ -460,6 +480,8 @@ def _write_encrypted_chunks(
         )
         remaining_padded -= take
         index += 1
+        if on_bytes is not None:
+            on_bytes(total)
     return total
 
 
@@ -469,6 +491,7 @@ def _write_decrypted_chunks(
     content_key: bytes,
     header_before: bytes,
     expected_size: int,
+    on_bytes: Callable[[int], None] | None = None,
 ) -> int:
     """Decrypt all chunks, writing only the first ``expected_size`` bytes.
 
@@ -504,6 +527,8 @@ def _write_decrypted_chunks(
             raise TamperedError("non-zero padding")
         total += len(plain)
         remaining_padded -= take
+        if on_bytes is not None:
+            on_bytes(min(total, expected_size))
     if total != padded:
         raise TamperedError("content length mismatch")
     if os.read(source_fd, 1):

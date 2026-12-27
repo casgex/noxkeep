@@ -498,8 +498,8 @@ class ExactRulesTestCase(UnchangedBase):
         source = self.write_source("f.txt", b"before", mtime_ns=mtime)
         real = vault_module.encrypt_file_observed
 
-        def encrypt_then_change(*args):
-            result = real(*args)
+        def encrypt_then_change(*args, **kwargs):
+            result = real(*args, **kwargs)
             source.write_bytes(b"after!")
             os.utime(source, ns=(mtime, mtime))
             return result
@@ -521,8 +521,8 @@ class ExactRulesTestCase(UnchangedBase):
         self.write_source("later/f.txt", b"after!", mtime_ns=mtime)
         real = vault_module.encrypt_file_observed
 
-        def encrypt_then_swap(*args):
-            result = real(*args)
+        def encrypt_then_swap(*args, **kwargs):
+            result = real(*args, **kwargs)
             source.parent.rename(self.root / "sources" / "old")
             (self.root / "sources" / "later").rename(source.parent)
             return result
