@@ -11,7 +11,7 @@ import termios
 import threading
 from pathlib import Path
 
-from cloudvault._text import count as _count
+from cloudvault._text import count_all as _count_all
 from cloudvault._text import delete_question as _delete_question
 from cloudvault._text import escape_text as _escape_text
 from cloudvault._text import format_time as _format_time
@@ -23,7 +23,7 @@ from cloudvault.keys import (
     read_words,
     recovery_lines,
 )
-from cloudvault.vault import create_vault, open_vault, recover_vault, select
+from cloudvault.vault import choose, create_vault, open_vault, recover_vault
 
 
 class _SignalStop(BaseException):
@@ -150,6 +150,8 @@ def _print_report(
     failed = report.failed
     for path in done:
         _write_line(stream_stdout, f"{verb}: {_escape_text(path)}")
+    for path in report.folders:
+        _write_line(stream_stdout, f"{verb}: {_escape_text(path)}/")
     for path, reason in skipped:
         _write_line(
             sys.stderr,
@@ -329,12 +331,17 @@ def _run_list(args: argparse.Namespace) -> int:
     passphrase = getpass.getpass("Passphrase: ")
     vault = open_vault(_vault_folder(args), passphrase)
     with _print_warnings_on_error(vault):
-        entries = vault.list_files()
+        listing = vault.list_all()
+    entries = listing.files
     for entry in entries:
         _write_line(
             sys.stdout,
             f"{entry.size:>10} {_format_time(entry.mtime_ns)} "
             f"{_escape_text(entry.path)}",
+        )
+    for path in listing.empty_folders():
+        _write_line(
+            sys.stdout, f"{'empty':>10} {'':16} {_escape_text(path)}/"
         )
     _write_line(sys.stdout, f"{len(entries)} files")
     for warning in vault.warnings:
@@ -355,6 +362,19 @@ def _run_restore(args: argparse.Namespace) -> int:
     return _print_report(sys.stdout, "restored", report, vault.warnings)
 
 
+def _run_create_folder(args: argparse.Namespace) -> int:
+    """Run the ``create-folder`` command."""
+    passphrase = getpass.getpass("Passphrase: ")
+    vault = open_vault(_vault_folder(args), passphrase)
+    with _print_warnings_on_error(vault):
+        path = args.path.removesuffix("/")
+        vault.create_folder(path)
+    _write_line(sys.stdout, f"created: {_escape_text(path)}/")
+    for warning in vault.warnings:
+        _write_line(sys.stderr, f"warning: {_escape_text(warning)}")
+    return 0
+
+
 def _confirmed(question: str) -> bool:
     """Ask on the error output; only a clear yes counts."""
     if sys.stdin is None:
@@ -373,16 +393,20 @@ def _run_delete(args: argparse.Namespace) -> int:
     passphrase = getpass.getpass("Passphrase: ")
     vault = open_vault(_vault_folder(args), passphrase)
     with _print_warnings_on_error(vault):
-        entries = select(vault.list_files(), args.path)
+        chosen = choose(vault.list_all(), args.path)
         for warning in vault.warnings:
             _write_line(sys.stderr, f"warning: {_escape_text(warning)}")
         vault.warnings = []
-        if not _confirmed(_delete_question(entries)):
+        empty = len(chosen.empty_folders())
+        question = _delete_question(chosen.files, empty_folders=empty)
+        if not _confirmed(question):
             return _report_error("nothing was deleted")
-        report = vault.delete(entries)
+        report = vault.delete(chosen.files, chosen.folders)
     for path in report.done:
         _write_line(sys.stdout, f"deleted: {_escape_text(path)}")
-    number = _count(len(report.done), "file", "files")
+    for path in report.folders:
+        _write_line(sys.stdout, f"deleted: {_escape_text(path)}/")
+    number = _count_all(len(report.done), empty)
     _write_line(sys.stdout, f"{number} deleted")
     for warning in vault.warnings:
         _write_line(sys.stderr, f"warning: {_escape_text(warning)}")
@@ -467,6 +491,13 @@ def _build_parser() -> argparse.ArgumentParser:
         help="replace files that already exist",
     )
 
+    folder_parser = subparsers.add_parser(
+        "create-folder", help="make an empty folder in the vault"
+    )
+    folder_parser.add_argument(
+        "path", metavar="PATH", help="folder in the vault, such as a/b"
+    )
+
     delete_parser = subparsers.add_parser(
         "delete", help="delete files from the vault for ever"
     )
@@ -489,6 +520,8 @@ def _run(args: argparse.Namespace) -> int:
         return _run_list(args)
     if args.command == "restore":
         return _run_restore(args)
+    if args.command == "create-folder":
+        return _run_create_folder(args)
     if args.command == "delete":
         return _run_delete(args)
     return 2

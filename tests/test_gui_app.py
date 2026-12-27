@@ -50,6 +50,7 @@ from cloudvault.errors import AccessEndedError, RemoteError
 from cloudvault.gui.app import MainWindow
 from cloudvault.gui.connect import ConnectPage
 from cloudvault.gui.files import FilesPage
+from cloudvault.gui.folder import FolderDialog
 from cloudvault.gui.start import (
     CodePage,
     RevealPage,
@@ -67,7 +68,12 @@ from cloudvault.gui.transfer import (
 from cloudvault.index import IndexEntry
 from cloudvault.keys import create_key_file, to_recovery_code
 from cloudvault.remote import Remote
-from cloudvault.vault import create_vault, open_vault, recover_vault
+from cloudvault.vault import (
+    Listing,
+    create_vault,
+    open_vault,
+    recover_vault,
+)
 
 from tests.test_keys import old_recovery_code
 from tests.test_vault import FAST_PARAMS, VaultTestCase
@@ -739,6 +745,165 @@ class Deleting(WindowTestCase):
         self.assertEqual(self.cloud_snapshot(), self.start)
 
 
+class Folders(WindowTestCase):
+    """Creating folders in the vault and using them."""
+
+    def setUp(self):
+        super().setUp()
+        self.create()
+        self.open_it().upload(self.make_tree(
+            self.root / "from" / "docs", {"a": b"a"}
+        ))
+
+    def dialog(self, window, place=""):
+        """Ask for a new folder in ``place``; return the dialog."""
+        window._files.folder_wanted.emit(place)
+        (dialog,) = [
+            d for d in window.findChildren(FolderDialog) if d.isVisible()
+        ]
+        return dialog
+
+    def make(self, window, name, place=""):
+        """Create a folder through the dialog."""
+        dialog = self.dialog(window, place)
+        dialog.findChild(QLineEdit, "nameEdit").setText(name)
+        dialog.findChild(QPushButton, "createButton").click()
+
+    def test_create_upload_and_delete(self):
+        window = self.unlocked()
+        self.make(window, "new", "docs")
+        self.assertEqual(self.text(window, "titleLabel"), "Creating a folder")
+        self.wait_page(window, FilesPage)
+        self.wait(lambda: window.task is None)
+        self.assertEqual(window.folders, ["docs/new"])
+        view = window.page.findChild(QTreeView, "filesView")
+        (row,) = view.selectionModel().selectedRows()
+        self.assertEqual(row.data(), "new")
+
+        window._files.upload_into_wanted.emit([], "docs/new")
+        self.assertEqual(
+            self.text(window, "titleLabel"), 'Upload to "docs/new"'
+        )
+        note = self.write_file(self.root / "note", b"note")
+        window.page.add_sources([note])
+        self.press(window, "startButton")
+        self.wait_page(window, ResultPage)
+        self.press(window, "doneButton")
+        self.wait_page(window, FilesPage)
+        self.wait(lambda: window.task is None)
+        self.assertEqual(
+            [e.path for e in window.entries], ["docs/a", "docs/new/note"]
+        )
+
+        window.ask_delete(["docs/new/note"], 0)
+        self.press_question(window, "Delete")
+        self.press(window, "doneButton")
+        self.wait(lambda: window.entries is not None)
+        self.assertEqual(window.folders, ["docs/new"])
+        window.ask_delete(["docs/new"], 0)
+        (box,) = self.questions(window)
+        self.assertEqual(
+            box.text(),
+            "Delete 1 empty folder from the vault? This cannot be undone.",
+        )
+        self.press_question(window, "Delete")
+        self.assertEqual(
+            self.text(window, "summaryLabel"), "1 empty folder deleted"
+        )
+        self.assertEqual(self.open_it().list_all().folders, [])
+
+    def press_question(self, window, text):
+        """Answer the question and wait for the result."""
+        (box,) = self.questions(window)
+        (button,) = [b for b in box.buttons() if b.text() == text]
+        button.click()
+        self.wait_page(window, ResultPage)
+
+    def test_names_that_are_taken_or_not_allowed(self):
+        window = self.unlocked()
+        before = self.cloud_snapshot()
+        for place, name, error in (
+            ("", "docs", "already there"),
+            ("docs", "a", "already there"),
+            ("docs", "..", "cannot be used"),
+            ("", "x" * 5000, "cannot be used"),
+            ("", ".cloudvault-tmp-abcdefgh", "temporary file"),
+            ("", "\u5199" * 86, "The name is too long."),
+        ):
+            with self.subTest(name=name[:9]):
+                dialog = self.dialog(window, place)
+                dialog.findChild(QLineEdit, "nameEdit").setText(name)
+                dialog.findChild(QPushButton, "createButton").click()
+                self.assertIn(
+                    error, dialog.findChild(QWidget, "errorBanner").text()
+                )
+                self.assertIsNone(window.task)
+                dialog.reject()
+                APP.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        self.assertEqual(self.cloud_snapshot(), before)
+
+    def test_replaced_names_are_those_of_the_folder(self):
+        window = self.unlocked()
+        sources = [
+            self.write_file(self.root / "x" / name, b"") for name in ("a", "b")
+        ]
+        window.show_upload(sources, "docs")
+        view = window.page.sourcesView
+        self.assertEqual(
+            [view.topLevelItem(row).text(1) for row in (0, 1)],
+            ['replaces or updates "a"', "new"],
+        )
+
+    def test_created_meanwhile_on_another_computer(self):
+        window = self.unlocked()
+        self.open_it().create_folder("new")
+        self.make(window, "new")
+        self.wait_page(window, FilesPage)
+        self.wait(lambda: window.task is None)
+        self.assertIn("already in the vault", window.page.findChild(
+            QWidget, "errorBanner").text())
+        self.assertIsNone(window.entries)
+
+    def test_failure_forgets_the_list(self):
+        window = self.unlocked()
+        with patch.object(
+            Remote, "upload", side_effect=RemoteError("no answer")
+        ):
+            self.make(window, "new")
+            self.wait(lambda: window.task is None)
+        self.assertIsInstance(window.page, FilesPage)
+        self.assertIsNone(window.entries)
+        self.assertIn("read the list again", window.page.findChild(
+            QWidget, "errorBanner").text())
+
+    def test_locked_with_the_open_dialog(self):
+        self.open_it().create_folder("new")
+        window = self.unlocked()
+        self.assertEqual(window.folders, ["new"])
+        self.dialog(window)
+        window.lock()
+        QTest.qWait(50)
+        self.assertEqual(window.findChildren(FolderDialog), [])
+        self.assertIsNone(window.task)
+        self.assertEqual(window.folders, [])
+
+    def test_restore_an_empty_folder(self):
+        self.open_it().create_folder("photos/2026")
+        window = self.unlocked()
+        window.show_restore(["photos"])
+        self.assertEqual(
+            self.text(window, "countLabel"), "2 empty folders"
+        )
+        window.page.set_destination(self.root / "out")
+        self.press(window, "startButton")
+        self.wait_page(window, ResultPage)
+        self.assertEqual(
+            self.text(window, "summaryLabel"),
+            "0 files and 2 folders restored, 0 failed",
+        )
+        self.assertTrue((self.root / "out/photos/2026").is_dir())
+
+
 class PretendSignIn:
     """Stands in for ``SignIn``: the test decides what happens."""
 
@@ -1054,7 +1219,7 @@ class Connect(WindowTestCase):
     def test_sign_in_again_during_deleting(self):
         window = self.ended()
         entry = IndexEntry("a", "0" * 32, 1, 0)
-        window.delete([entry])
+        window.delete(Listing([entry], []))
         self.wait_page(window, ConnectPage)
         self.assertEqual(self.view(window), 5)
         self.renew(window)

@@ -807,6 +807,128 @@ class IndexSerializationTestCase(unittest.TestCase):
                     )
 
 
+class FolderTests(unittest.TestCase):
+    def test_round_trip_with_folders(self):
+        index = Index(
+            vault_id=VAULT_ID,
+            generation=2,
+            files={
+                "docs/a.txt": make_entry("docs/a.txt", "aa" * 16, 12, 123),
+            },
+            folders=("docs", "empty", "docs/sub"),
+        )
+        data = to_bytes(index)
+        parsed = json.loads(data.decode("ascii"))
+        self.assertEqual(parsed["version"], 2)
+        self.assertEqual(
+            parsed["folders"], ["docs", "docs/sub", "empty"]
+        )
+        result = from_bytes(data)
+        self.assertEqual(result.folders, ("docs", "docs/sub", "empty"))
+        self.assertEqual(result.files, index.files)
+
+    def test_folder_order_does_not_matter_for_bytes(self):
+        files = {
+            "docs/a.txt": make_entry("docs/a.txt", "aa" * 16, 12, 123),
+        }
+        first = Index(
+            vault_id=VAULT_ID, generation=2, files=files,
+            folders=("empty", "docs"),
+        )
+        second = Index(
+            vault_id=VAULT_ID, generation=2, files=files,
+            folders=("docs", "empty"),
+        )
+        self.assertEqual(to_bytes(first), to_bytes(second))
+
+    def test_without_folders_version_1_and_no_key(self):
+        index = Index(
+            vault_id=VAULT_ID, generation=1, files={}, folders=()
+        )
+        parsed = json.loads(to_bytes(index).decode("ascii"))
+        self.assertEqual(parsed["version"], 1)
+        self.assertNotIn("folders", parsed)
+
+    def test_version_1_with_folders_refused(self):
+        parsed = valid_dict()
+        parsed["folders"] = ["docs"]
+        with self.assertRaises(FormatError):
+            from_bytes(dump(parsed))
+
+    def test_version_2_without_folders_refused(self):
+        parsed = valid_dict()
+        parsed["version"] = 2
+        with self.assertRaises(FormatError):
+            from_bytes(dump(parsed))
+
+    def test_version_2_bad_folders_refused(self):
+        for value in ([], "docs", 42, None, True, [123], ["docs", 1]):
+            with self.subTest(folders=value):
+                parsed = valid_dict()
+                parsed["version"] = 2
+                parsed["folders"] = value
+                with self.assertRaises(FormatError):
+                    from_bytes(dump(parsed))
+
+    def test_version_2_duplicate_folder_refused(self):
+        parsed = valid_dict()
+        parsed["version"] = 2
+        parsed["folders"] = ["docs", "docs"]
+        with self.assertRaises(FormatError):
+            from_bytes(dump(parsed))
+
+    def test_version_2_unsafe_folder_refused(self):
+        for folder in ("../x", "a//b", ""):
+            with self.subTest(folder=repr(folder)):
+                parsed = valid_dict()
+                parsed["version"] = 2
+                parsed["folders"] = [folder]
+                with self.assertRaises(UnsafePathError):
+                    from_bytes(dump(parsed))
+
+    def test_version_2_folder_that_is_a_file_refused(self):
+        parsed = valid_dict()
+        parsed["version"] = 2
+        parsed["folders"] = ["docs/a.txt"]
+        with self.assertRaises(FormatError):
+            from_bytes(dump(parsed))
+
+    def test_version_2_file_above_folder_refused(self):
+        parsed = valid_dict()
+        parsed["version"] = 2
+        parsed["folders"] = ["b.txt/sub"]
+        with self.assertRaises(FormatError):
+            from_bytes(dump(parsed))
+
+    def test_version_3_and_true_refused(self):
+        for version in (3, True):
+            with self.subTest(version=version):
+                parsed = valid_dict()
+                parsed["version"] = version
+                parsed["folders"] = ["docs"]
+                with self.assertRaises(FormatError):
+                    from_bytes(dump(parsed))
+
+    def test_folder_with_files_and_nested_folders_accepted(self):
+        parsed = valid_dict()
+        parsed["version"] = 2
+        parsed["folders"] = ["docs/sub", "docs"]
+        result = from_bytes(dump(parsed))
+        self.assertEqual(result.folders, ("docs", "docs/sub"))
+        index = Index(
+            vault_id=VAULT_ID,
+            generation=7,
+            files={
+                "docs/a.txt": make_entry(
+                    "docs/a.txt", "aa" * 16, 12, 123456789
+                ),
+                "b.txt": make_entry("b.txt", "bb" * 16, 0, 0),
+            },
+            folders=("docs", "docs/sub"),
+        )
+        self.assertEqual(from_bytes(to_bytes(index)), index)
+
+
 class IndexFileTestCase(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()

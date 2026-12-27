@@ -57,14 +57,33 @@ def count(number: int, one: str, many: str) -> str:
     return f"{number:,} {one if number == 1 else many}"
 
 
-def delete_question(entries: Sequence[IndexEntry], hidden: int = 0) -> str:
-    """Return the question before ``entries`` are deleted."""
+def count_all(files: int, empty_folders: int, size: str = "") -> str:
+    """Return a text such as ``2 files and 1 empty folder``."""
+    parts = []
+    if files or not empty_folders:
+        parts.append(count(files, "file", "files") + size)
+    if empty_folders:
+        parts.append(count(empty_folders, "empty folder", "empty folders"))
+    return " and ".join(parts)
+
+
+def amount(entries: Sequence[IndexEntry], empty_folders: int = 0) -> str:
+    """Return how much this is, such as ``2 files (5 B)``."""
     size = format_size(sum(entry.size for entry in entries))
-    number = count(len(entries), "file", "files")
-    lines = [f"Delete {number} ({size}) from the vault?"]
+    return count_all(len(entries), empty_folders, f" ({size})")
+
+
+def delete_question(
+    entries: Sequence[IndexEntry], hidden: int = 0, empty_folders: int = 0
+) -> str:
+    """Return the question before files and folders are deleted.
+
+    A search hides ``hidden`` of them.
+    """
+    lines = [f"Delete {amount(entries, empty_folders)} from the vault?"]
     if hidden:
         lines.append(f"Your search hides {hidden:,} of them.")
-    lines.append(
-        "This cannot be undone. The files on your computer stay."
-    )
+    lines.append("This cannot be undone.")
+    if entries:
+        lines.append("The files on your computer stay.")
     return " ".join(lines)

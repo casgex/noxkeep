@@ -37,7 +37,7 @@ The vault also keeps an encrypted index of the files stored. The index is encryp
 - An upload that breaks off changes nothing in the vault.
 - Files deleted on this computer stay in the vault until you [delete](#delete-files) them there too.
 - Only one computer at a time may upload or delete.
-- Links and empty folders are not stored.
+- Links and empty folders are not stored when you upload. You can [make empty folders](#folders) in the vault itself.
 - Do not put the vault folder inside a folder that another program synchronises.
 - If a command says the cloud holds an older or different version of the vault, do not upload again from this folder. Open the vault with `init --recover` in a new vault folder, look at the warnings, and upload missing files again.
 
@@ -69,7 +69,8 @@ The second line lets the environment in `.venv` see PySide6. It keeps what is al
 It uses the same vault as the commands, `~/.local/share/cloudvault`. `--vault FOLDER` chooses another one. The window needs rclone too, as the commands do. It can connect a [OneDrive](#onedrive) or [Google Drive](#google-drive) account by itself; for others, set up rclone first.
 
 - Drag files or folders into the window, or press Upload. Several things are uploaded together, and Cancel undoes all of them.
-- A file or folder with a name that is already at the top of the vault replaces or updates that one, even if it comes from another place. The upload screen shows this before it starts.
+- Upload puts things at the top of the vault. To put them into a folder, drag them onto it, or right-click it and choose Upload here…
+- A file or folder with a name that is already in that place replaces or updates that one, even if it comes from another place. The upload screen shows this before it starts.
 - To restore, select files or folders. A selected folder is restored as a whole, also the files that a search hides. Existing files are only replaced if you tick the box.
 - To delete, select files or folders and press Delete…, see [Delete files](#delete-files).
 - The window locks after 10 minutes without use, but not while it works for you. Lock the screen of your computer too when you leave it.
@@ -119,7 +120,21 @@ Each example uses the same `--vault`. A real target looks like `gdrive:backup`. 
 | `list` | Lists the files in the vault. | None. |
 | `restore PATH --to FOLDER` | Restores one file or folder from the vault. | `--to FOLDER` is required. `--overwrite` replaces files that already exist. |
 | `restore --all --to FOLDER` | Restores every file in the vault. | `--all` and `--to FOLDER` are required. `--overwrite` replaces files that already exist. |
+| `create-folder PATH` | Makes an empty folder in the vault, and missing folders above it. | None. |
 | `delete PATH...` | Deletes files or folders from the vault. Asks first; only `y` or `yes` goes on. | None. |
+
+## Folders
+
+Press New folder… in the window, or right-click a folder or an empty place in the list. The new folder is made in the folder you selected or clicked. With the command:
+
+```sh
+.venv/bin/python -m cloudvault --vault ~/cloudvault-test/vault create-folder photos/2026
+```
+
+- A folder that you made stays until you delete it, also without files. A folder that came with an upload goes away with its last file.
+- Restore makes your empty folders too.
+- To upload into a folder with the command, give the whole name: `upload note.txt --as photos/2026/note.txt`.
+- **Once a vault has a folder that you made, every computer that uses it needs this version of CloudVault or a newer one.** An older one says that the vault is an older or different version, or that a list cannot be read. Do not follow its advice to delete the list. When all folders that you made are deleted, older versions can read the vault again.
 
 ## Delete files
 
@@ -273,10 +288,10 @@ with TemporaryDirectory() as tmp:
 | `cloudvault/errors.py` | Error types used by the other modules. |
 | `cloudvault/keys.py` | Master keys, key files, passphrases and recovery codes. |
 | `cloudvault/__main__.py` | Entry point that runs the command line. |
-| `cloudvault/cli.py` | The commands: init, upload, list, restore and delete. |
+| `cloudvault/cli.py` | The commands: init, upload, list, restore, create-folder and delete. |
 | `cloudvault/index.py` | The encrypted index of the files in a vault. |
 | `cloudvault/remote.py` | Transfer of encrypted files with rclone. |
-| `cloudvault/vault.py` | Vault operations: create, recover, open, upload, restore and delete. |
+| `cloudvault/vault.py` | Vault operations: create, recover, open, upload, restore, make folders and delete. |
 
 See [DESIGN.md](DESIGN.md) for the full security design.
 

@@ -49,6 +49,7 @@ class Index:
     generation: int
     files: dict[str, IndexEntry]
     history: tuple[tuple[int, str], ...] = ()
+    folders: tuple[str, ...] = ()
 
 
 def index_key(master_key: bytes) -> bytes:
@@ -86,6 +87,9 @@ def to_bytes(index: Index) -> bytes:
             raise FormatError("duplicate object in index")
         seen_objects.add(entry.object_id)
         _validate_size_mtime(entry.size, entry.mtime_ns)
+    if not isinstance(index.folders, tuple):
+        raise FormatError("invalid index")
+    folders = _validate_folders(index.folders, set(index.files))
     _check_no_folder_conflict(set(index.files))
     files = [
         {
@@ -104,6 +108,9 @@ def to_bytes(index: Index) -> bytes:
         "vault_id": index.vault_id,
         "version": 1,
     }
+    if folders:
+        document["folders"] = list(folders)
+        document["version"] = 2
     return json.dumps(
         document,
         ensure_ascii=True,
@@ -128,18 +135,23 @@ def from_bytes(data: bytes) -> Index:
         raise
     except (ValueError, UnicodeDecodeError, RecursionError) as exc:
         raise FormatError("invalid index") from exc
-    if not isinstance(document, dict) or set(document) != {
+    if not isinstance(document, dict):
+        raise FormatError("invalid index")
+    base_keys = {
         "files",
         "format",
         "generation",
         "history",
         "vault_id",
         "version",
-    }:
+    }
+    version = document.get("version")
+    if not _is_int(version) or version not in (1, 2):
+        raise FormatError("invalid index")
+    expected = base_keys | ({"folders"} if version == 2 else set())
+    if set(document) != expected:
         raise FormatError("invalid index")
     if document["format"] != "cloudvault-index":
-        raise FormatError("invalid index")
-    if not _is_int(document["version"]) or document["version"] != 1:
         raise FormatError("invalid index")
     _validate_header(document["vault_id"], document["generation"])
     history = _validate_history(
@@ -176,11 +188,18 @@ def from_bytes(data: bytes) -> Index:
             mtime_ns=raw["mtime_ns"],
         )
     _check_no_folder_conflict(set(files))
+    folders: tuple[str, ...] = ()
+    if version == 2:
+        raw_folders = document["folders"]
+        if not isinstance(raw_folders, list) or not raw_folders:
+            raise FormatError("invalid index")
+        folders = _validate_folders(raw_folders, set(files))
     return Index(
         vault_id=document["vault_id"],
         generation=document["generation"],
         files=files,
         history=history,
+        folders=folders,
     )
 
 
@@ -315,6 +334,30 @@ def _is_lower_hex(value: Any) -> bool:
         and len(value) == 32
         and _HEX_DIGITS.issuperset(value)
     )
+
+
+def _validate_folders(
+    folders: Any, files: set[str]
+) -> tuple[str, ...]:
+    """Validate folder paths against ``files``; return them sorted."""
+    if not isinstance(folders, (list, tuple)):
+        raise FormatError("invalid index")
+    seen: set[str] = set()
+    for folder in folders:
+        if not isinstance(folder, str):
+            raise FormatError("invalid index")
+        _validate_path(folder)
+        if folder in seen:
+            raise FormatError("duplicate folder in index")
+        seen.add(folder)
+        if folder in files:
+            raise FormatError("path is also a folder in index")
+        prefix = ""
+        for part in folder.split("/")[:-1]:
+            prefix = part if not prefix else prefix + "/" + part
+            if prefix in files:
+                raise FormatError("path is also a folder in index")
+    return tuple(sorted(seen))
 
 
 def _check_no_folder_conflict(paths: set[str]) -> None:

@@ -66,6 +66,8 @@ _RECORD_NAME = "uploaded.json"
 _MAX_RECORD_SIZE = 1024**3
 _MIN_CTIME_AGE_NS = 60_000_000_000
 _COARSE_CTIME_NS = 10_000_000
+# The longest name of a file or folder on Linux, in bytes.
+_NAME_MAX = 255
 _GENERATION_MAX = 999_999_999_999
 _HEX_DIGITS = frozenset("0123456789abcdef")
 _TEMP_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_")
@@ -81,8 +83,27 @@ class Report:
     skipped: list[tuple[str, str]]
     failed: list[tuple[str, str]]
     unchanged: list[str] = field(default_factory=list)
+    # Created folders that were restored or deleted.
+    folders: list[str] = field(default_factory=list)
     # Why a restore could not go on, if the access to the cloud ended.
     access_ended: AccessEndedError | None = None
+
+
+@dataclass(frozen=True)
+class Listing:
+    """What is in a vault, both sorted by path.
+
+    ``folders`` are the ones that were created, not those that exist only
+    because a file is in them.
+    """
+
+    files: list[IndexEntry]
+    folders: list[str]
+
+    def empty_folders(self) -> list[str]:
+        """Return the created folders without a file at any depth."""
+        above = _above(entry.path for entry in self.files)
+        return [path for path in self.folders if path not in above]
 
 
 @dataclass(frozen=True)
@@ -146,43 +167,65 @@ class Vault:
         self, *, control: Control | None = None
     ) -> list[IndexEntry]:
         """Return the stored files, sorted by path."""
+        return self.list_all(control=control).files
+
+    def list_all(self, *, control: Control | None = None) -> Listing:
+        """Return the stored files and the created folders."""
         with self._locked(control) as ctl:
             ctl.step("reading")
             index = self._read_newest_index().index
             self._warn_broken_objects(index)
             ctl.commit()
-            return sorted(index.files.values(), key=lambda e: e.path)
+            return _listing(index)
+
+    def create_folder(
+        self, path: str, *, control: Control | None = None
+    ) -> Listing:
+        """Make an empty folder in the vault; return what is in it now.
+
+        Missing folders above it are made too.
+        """
+        with self._locked(control) as ctl:
+            return self._create_folder_locked(path, ctl)
 
     def upload(
         self,
         source: Path | Iterable[Path],
         *,
         stored_as: str | None = None,
+        into: str | None = None,
         again: bool = False,
         control: Control | None = None,
     ) -> Report:
-        """Encrypt ``source``, one or several, and send it to the cloud."""
+        """Encrypt ``source``, one or several, and send it to the cloud.
+
+        ``into`` is a folder of the vault, instead of the top.
+        """
         if isinstance(source, (str, os.PathLike)):
             sources = [Path(source)]
         else:
             sources = [Path(item) for item in source]
         with self._locked(control) as ctl:
-            return self._upload_locked(sources, stored_as, again, ctl)
+            return self._upload_locked(
+                sources, stored_as, into, again, ctl
+            )
 
     def delete(
         self,
         entries: Iterable[IndexEntry],
+        folders: Iterable[str] = (),
         *,
         control: Control | None = None,
     ) -> Report:
-        """Delete ``entries``, as ``list_files`` gave them, for ever.
+        """Delete files and created folders, as ``list_all`` gave them.
 
-        If one of them is not in the vault like that any more, nothing is
-        deleted. Files on this computer are not touched.
+        This is for ever. If one of them is not in the vault like that any
+        more, nothing is deleted. Files on this computer are not touched.
         """
         chosen = list(entries)
+        chosen_folders = sorted(set(folders))
         with self._locked(control) as ctl:
-            return self._delete_locked(chosen, ctl)
+            return self._delete_locked(chosen, chosen_folders, ctl)
 
     def restore(
         self,
@@ -276,6 +319,7 @@ class Vault:
         self,
         sources: list[Path],
         stored_as: str | None,
+        into: str | None,
         again: bool,
         ctl: Control,
     ) -> Report:
@@ -289,7 +333,9 @@ class Vault:
         checked = []
         for source in sources:
             try:
-                source_info, base = self._check_source(source, stored_as)
+                source_info, base = self._check_source(
+                    source, stored_as, into
+                )
             except (ValueError, UnsafePathError) as exc:
                 if len(sources) == 1:
                     raise
@@ -311,12 +357,7 @@ class Vault:
             candidates += walked[0]
             skipped += walked[1]
             failed += walked[2]
-        parent_paths: set[str] = set()
-        for existing in index.files:
-            prefix = ""
-            for part in existing.split("/")[:-1]:
-                prefix = part if not prefix else prefix + "/" + part
-                parent_paths.add(prefix)
+        parent_paths = _all_folders(index)
         kept: list[tuple[Path, str]] = []
         for src_path, stored in candidates:
             other: str | None = None
@@ -327,8 +368,9 @@ class Vault:
                     other = prefix
                     break
             if other is None and stored in parent_paths:
+                other = stored + "/"
                 for existing in sorted(index.files):
-                    if existing.startswith(stored + "/"):
+                    if existing.startswith(other):
                         other = existing
                         break
             if other is None:
@@ -443,7 +485,8 @@ class Vault:
                 sending_index = True
 
             new_index = self._send_index(
-                newest, new_files, record | new_rows, ctl, begun
+                newest, new_files, index.folders,
+                record | new_rows, ctl, begun,
             )
             self._cleanup_after_upload(index, new_index, done, ctl)
             self._add_broken_warnings(broken_paths, done)
@@ -481,11 +524,12 @@ class Vault:
         self,
         newest: _NewestIndex,
         files: dict[str, IndexEntry],
+        folders: Iterable[str],
         record: dict[str, tuple[int, int, int, int]],
         ctl: Control,
         begun: Callable[[], None],
     ) -> Index:
-        """Make a new index with ``files`` the newest one in the cloud.
+        """Make a new index with these files the newest one in the cloud.
 
         This is the point of no return: ``begun`` is called right before
         the index is sent, because it may arrive whatever happens then.
@@ -516,6 +560,7 @@ class Vault:
                 index.history
                 + ((index.generation, old_id),)
             )[-1000:],
+            folders=tuple(sorted(folders)),
         )
         local_index = work / f"index-{new_generation:012d}.cvlt"
         try:
@@ -587,24 +632,66 @@ class Vault:
             )
             return {}
 
-    def _delete_locked(
-        self, entries: list[IndexEntry], ctl: Control
-    ) -> Report:
-        """Delete ``entries`` inside the lock."""
+    def _create_folder_locked(self, path: str, ctl: Control) -> Listing:
+        """Make an empty folder inside the lock."""
         ctl.step("reading")
-        if not entries:
+        check_folder_path(path)
+        newest = self._read_newest_index()
+        self._refuse_unknown_indexes(newest)
+        index = newest.index
+        existing = _all_folders(index)
+        if path in existing:
+            raise ValueError("this folder is already in the vault")
+        wanted = [*_parents(path), path]
+        if any(part in index.files for part in wanted):
+            raise ValueError("a file in the vault has this name")
+        sending_index = False
+
+        def begun() -> None:
+            nonlocal sending_index
+            sending_index = True
+
+        try:
+            new_index = self._send_index(
+                newest,
+                index.files,
+                {*index.folders, *(p for p in wanted if p not in existing)},
+                self._usable_record(),
+                ctl,
+                begun,
+            )
+        except BaseException as exc:
+            if sending_index:
+                exc.add_note(
+                    "the folder may already be in the vault; "
+                    "read the list again"
+                )
+            raise
+        ctl.start_deleting()
+        self._delete_old_indexes(index, new_index, ctl)
+        return _listing(new_index)
+
+    def _delete_locked(
+        self, entries: list[IndexEntry], folders: list[str], ctl: Control
+    ) -> Report:
+        """Delete files and created folders inside the lock."""
+        ctl.step("reading")
+        if not entries and not folders:
             raise ValueError("no files given")
         newest = self._read_newest_index()
         self._refuse_unknown_indexes(newest)
         files = dict(newest.index.files)
         # Only what the user saw: not a newer version of a file, which
         # another computer may have uploaded since.
-        for entry in entries:
-            if files.get(entry.path) != entry:
-                raise VaultStateError(
-                    "the files in the vault have changed; nothing was "
-                    "deleted. Read the list again"
-                )
+        left_folders = set(newest.index.folders)
+        if any(files.get(e.path) != e for e in entries) or not (
+            left_folders.issuperset(folders)
+        ):
+            raise VaultStateError(
+                "the files in the vault have changed; nothing was "
+                "deleted. Read the list again"
+            )
+        left_folders.difference_update(folders)
         paths = sorted({entry.path for entry in entries})
         for path in paths:
             del files[path]
@@ -616,7 +703,8 @@ class Vault:
 
         try:
             new_index = self._send_index(
-                newest, files, self._usable_record(), ctl, begun
+                newest, files, left_folders,
+                self._usable_record(), ctl, begun,
             )
             self._cleanup_after_delete(newest.index, new_index, ctl)
         except BaseException as exc:
@@ -626,7 +714,7 @@ class Vault:
                     "read the list again"
                 )
             raise
-        return Report(paths, [], [])
+        return Report(paths, [], [], folders=folders)
 
     def _cleanup_after_delete(
         self, old_index: Index, new_index: Index, ctl: Control
@@ -668,7 +756,7 @@ class Vault:
         self._delete_old_indexes(old_index, new_index, ctl)
 
     def _check_source(
-        self, source: Path, stored_as: str | None
+        self, source: Path, stored_as: str | None, into: str | None
     ) -> tuple[os.stat_result, str]:
         """Check one source; return its status and its stored name."""
         if stored_as is not None and not isinstance(stored_as, str):
@@ -687,6 +775,8 @@ class Vault:
         ):
             raise ValueError("source must be a file or a folder")
         base = source.name if stored_as is None else stored_as
+        if into is not None:
+            base = f"{into}/{base}"
         if any(_is_temp_name(part) for part in base.split("/")):
             raise ValueError(
                 "stored name contains a temporary file name"
@@ -806,7 +896,9 @@ class Vault:
         ):
             raise ValueError("destination is inside the cloud target")
         index = self._read_newest_index().index
-        selected = select(index.files.values(), paths)
+        chosen = choose(_listing(index), paths)
+        selected = chosen.files
+        made: list[str] = []
         done: list[str] = []
         failed: list[tuple[str, str]] = []
         cleaned: set[Path] = set()
@@ -818,6 +910,25 @@ class Vault:
         remote_errors = 0
         ended: AccessEndedError | None = None
         try:
+            # The deepest ones first, which make those above them too.
+            above = _above(chosen.folders)
+            good: set[str] = set()
+            for folder in sorted(chosen.folders, key=above.__contains__):
+                ctl.check()
+                if folder in good:
+                    continue
+                try:
+                    _ensure_restore_dirs(
+                        destination, f"{folder}/", protected
+                    )
+                except OSError as exc:
+                    failed.append((folder, _reason(exc)))
+                    continue
+                while folder and folder not in good:
+                    good.add(folder)
+                    folder = folder.rpartition("/")[0]
+            failed.sort()
+            made += [path for path in chosen.folders if path in good]
             for position, entry in enumerate(selected):
                 ctl.start_file(entry.path, entry.size)
                 target = destination / Path(*entry.path.split("/"))
@@ -895,11 +1006,13 @@ class Vault:
             if not ctl.close():
                 raise
             cancelled = CancelledError("cancelled")
-            cancelled.report = Report(done, [], failed)
+            cancelled.report = Report(done, [], failed, folders=made)
             if isinstance(exc, CancelledError):
                 raise cancelled from None
             raise cancelled from exc
-        return Report(done, [], failed, access_ended=ended)
+        return Report(
+            done, [], failed, folders=made, access_ended=ended
+        )
 
     # -- walking ---------------------------------------------------------
 
@@ -1131,31 +1244,78 @@ class Vault:
                 self.warnings.append(f"{reason}: {path}")
 
 
-def select(
-    entries: Iterable[IndexEntry], paths: list[str] | None
-) -> list[IndexEntry]:
-    """Return those that are in ``paths``, files or folders, sorted."""
-    entries = sorted(entries, key=lambda e: e.path)
+def _parents(path: str) -> list[str]:
+    """Return the folders above ``path``, the highest first."""
+    return [
+        path[:position]
+        for position, char in enumerate(path)
+        if char == "/"
+    ]
+
+
+def _above(paths: Iterable[str]) -> set[str]:
+    """Return all folders above ``paths``, also fast for deep ones."""
+    above: set[str] = set()
+    for path in paths:
+        while (path := path.rpartition("/")[0]) and path not in above:
+            above.add(path)
+    return above
+
+
+def _all_folders(index: Index) -> set[str]:
+    """Return every folder, created or only above something."""
+    return _above((*index.files, *index.folders)).union(index.folders)
+
+
+def _listing(index: Index) -> Listing:
+    """Return what ``index`` holds."""
+    return Listing(
+        sorted(index.files.values(), key=lambda e: e.path),
+        sorted(index.folders),
+    )
+
+
+def check_folder_path(path: str) -> None:
+    """Refuse a path that cannot be a folder of a vault."""
+    _validate_path(path)
+    parts = path.split("/")
+    if any(_is_temp_name(part) for part in parts):
+        raise ValueError("the name looks like a temporary file")
+    if any(len(os.fsencode(part)) > _NAME_MAX for part in parts):
+        # Nothing in it could be restored.
+        raise ValueError("the name is too long")
+
+
+def choose(listing: Listing, paths: list[str] | None) -> Listing:
+    """Return what is in ``paths``, which are files or folders."""
     if paths is None:
-        return entries
+        return listing
     if not paths:
         raise ValueError("no path given")
     wanted = {p[:-1] if p.endswith("/") else p for p in paths}
     found: set[str] = set()
-    selected = []
-    for entry in entries:
-        # The path itself and every folder above it.
-        names = {entry.path}
-        for position, char in enumerate(entry.path):
-            if char == "/":
-                names.add(entry.path[:position])
-        matching = names & wanted
-        if matching:
-            found |= matching
-            selected.append(entry)
+
+    def is_chosen(path: str) -> bool:
+        """Return whether ``path`` or a folder above it is wanted."""
+        matching = wanted.intersection((path, *_parents(path)))
+        found.update(matching)
+        return bool(matching)
+
+    result = Listing(
+        [entry for entry in listing.files if is_chosen(entry.path)],
+        [path for path in listing.folders if is_chosen(path)],
+    )
     if found != wanted:
         raise ValueError("no such path in the vault")
-    return selected
+    return result
+
+
+def select(
+    entries: Iterable[IndexEntry], paths: list[str] | None
+) -> list[IndexEntry]:
+    """Return those that are in ``paths``, files or folders, sorted."""
+    files = sorted(entries, key=lambda e: e.path)
+    return choose(Listing(files, []), paths).files
 
 
 @contextlib.contextmanager
@@ -1755,6 +1915,7 @@ def _ensure_restore_dirs(
     protected_infos = [
         info for info in (_stat_or_none(p) for p in protected) if info
     ]
+    # A path that ends with "/" is itself a folder.
     folders: list[Path] = []
     try:
         info = os.stat(destination)

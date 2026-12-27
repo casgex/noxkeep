@@ -5,19 +5,30 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 try:
     from PySide6.QtCore import (
         QItemSelectionModel,
+        QMimeData,
         QModelIndex,
+        QPoint,
+        QPointF,
         Qt,
         QUrl,
+    )
+    from PySide6.QtGui import (
+        QContextMenuEvent,
+        QDragLeaveEvent,
+        QDragMoveEvent,
+        QDropEvent,
     )
     from PySide6.QtWidgets import (
         QApplication,
         QLabel,
         QLineEdit,
+        QMenu,
         QPushButton,
         QTreeView,
         QWidget,
     )
     from PySide6.QtTest import QTest
+    from shiboken6 import isValid
 except ImportError as exc:
     import unittest
 
@@ -26,6 +37,7 @@ except ImportError as exc:
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from cloudvault.gui.files import FilesPage, paths_from_urls
 from cloudvault.index import IndexEntry
@@ -455,6 +467,215 @@ class FilesPageTests(unittest.TestCase):
         self.page.delete_wanted.connect(lambda *a: got.append(a))
         widget(self.page, QPushButton, "deleteButton").click()
         self.assertEqual(got, [(["a"], 0)])
+
+    def show_folders(self):
+        """Show files, created folders and an empty one."""
+        self.page.resize(900, 600)
+        self.page.set_files(self.sample(), ["docs/new", "photos"])
+        self.view.expandAll()
+        QTest.qWait(10)
+        return by_path(self.view.model())
+
+    def menu_at(self, position, reason=QContextMenuEvent.Reason.Mouse):
+        """Open the menu at a place of the list; return its actions."""
+        viewport = self.view.viewport()
+        event = QContextMenuEvent(
+            reason, position, viewport.mapToGlobal(position)
+        )
+        QApplication.sendEvent(viewport, event)
+        menus = [
+            m for m in self.page.findChildren(QMenu, "filesMenu")
+            if m.isVisible()
+        ]
+        if not menus:
+            return None
+        (menu,) = menus
+        self.addCleanup(lambda: isValid(menu) and menu.close())
+        return {a.text(): a for a in menu.actions() if a.text()}
+
+    def test_folders_are_shown(self):
+        indices = self.show_folders()
+        model = self.view.model()
+        for path, text in (
+            ("photos", "empty"), ("docs/new", "empty"), ("docs", "300 B")
+        ):
+            index = indices[path].siblingAtColumn(1)
+            self.assertEqual(model.data(index), text)
+        self.view.setCurrentIndex(indices["photos"])
+        self.assertEqual(
+            widget(self.page, QLabel, "selectionLabel").text(),
+            "Selected: 1 empty folder",
+        )
+        self.assertIn("5 files", widget(
+            self.page, QLabel, "countLabel").text())
+
+    def test_only_a_folder_is_not_an_empty_vault(self):
+        self.page.set_files([], ["photos"])
+        self.assertTrue(widget(self.page, QLabel, "emptyLabel").isHidden())
+        self.assertTrue(widget(
+            self.page, QPushButton, "restoreAllButton").isEnabled())
+        self.page.set_unknown()
+        self.assertFalse(widget(
+            self.page, QLabel, "emptyLabel").isHidden())
+
+    def test_new_folder_button_uses_the_selection(self):
+        indices = self.show_folders()
+        got = []
+        self.page.folder_wanted.connect(got.append)
+        for path in ("docs/new", "docs/a.txt", "zeta.txt", None):
+            self.view.clearSelection()
+            if path:
+                self.view.setCurrentIndex(indices[path])
+            widget(self.page, QPushButton, "folderButton").click()
+        self.view.selectAll()
+        widget(self.page, QPushButton, "folderButton").click()
+        self.assertEqual(got, ["docs/new", "docs", "", "", ""])
+
+    def test_menu_of_a_folder(self):
+        indices = self.show_folders()
+        folders, uploads, deletes, restores = [], [], [], []
+        self.page.folder_wanted.connect(folders.append)
+        self.page.upload_into_wanted.connect(lambda *a: uploads.append(a))
+        self.page.delete_wanted.connect(lambda *a: deletes.append(a))
+        self.page.restore_wanted.connect(restores.append)
+        self.view.setCurrentIndex(indices["zeta.txt"])
+        for name in ("New folder…", "Upload here…", "Restore…", "Delete…"):
+            place = self.view.visualRect(indices["docs/new"]).center()
+            actions = self.menu_at(place)
+            self.assertEqual(
+                list(actions),
+                ["New folder…", "Upload here…", "Restore…", "Delete…"],
+            )
+            actions[name].trigger()
+            self.page.findChildren(QMenu, "filesMenu")[-1].close()
+            QTest.qWait(10)
+        self.assertEqual(folders, ["docs/new"])
+        self.assertEqual(uploads, [([], "docs/new")])
+        self.assertEqual(restores, [["docs/new"]])
+        self.assertEqual(deletes, [(["docs/new"], 0)])
+
+    def test_menu_of_an_empty_place(self):
+        indices = self.show_folders()
+        self.view.setCurrentIndex(indices["docs"])
+        got = []
+        self.page.folder_wanted.connect(got.append)
+        low = self.view.viewport().rect().bottomLeft() + QPoint(20, -5)
+        actions = self.menu_at(low)
+        self.assertFalse(self.view.selectionModel().hasSelection())
+        self.assertFalse(actions["Delete…"].isEnabled())
+        self.assertFalse(actions["Restore…"].isEnabled())
+        actions["New folder…"].trigger()
+        self.assertEqual(got, [""])
+
+    def test_menu_keeps_a_larger_selection(self):
+        indices = self.show_folders()
+        self.view.selectAll()
+        place = self.view.visualRect(indices["photos"]).center()
+        self.menu_at(place)["Delete…"].trigger()
+        self.assertGreater(
+            len(self.view.selectionModel().selectedRows()), 5
+        )
+
+    def test_menu_with_the_keyboard(self):
+        indices = self.show_folders()
+        self.view.setCurrentIndex(indices["photos"])
+        got = []
+        self.page.folder_wanted.connect(got.append)
+        actions = self.menu_at(
+            QPoint(5, 5), QContextMenuEvent.Reason.Keyboard
+        )
+        actions["New folder…"].trigger()
+        self.assertEqual(got, ["photos"])
+
+    def test_no_menu_while_busy_or_unknown(self):
+        self.show_folders()
+        self.page.set_busy(True)
+        self.assertIsNone(self.menu_at(QPoint(20, 10)))
+        self.page.set_busy(False)
+        self.page.set_unknown()
+        self.assertIsNone(self.menu_at(QPoint(20, 10)))
+
+    def test_menu_in_an_empty_vault(self):
+        self.page.resize(900, 600)
+        self.page.set_files([])
+        QTest.qWait(10)
+        label = widget(self.page, QLabel, "emptyLabel")
+        place = label.rect().center()
+        QApplication.sendEvent(label, QContextMenuEvent(
+            QContextMenuEvent.Reason.Mouse, place, label.mapToGlobal(place)
+        ))
+        (menu,) = self.page.findChildren(QMenu, "filesMenu")
+        self.assertTrue(menu.isVisible())
+        menu.close()
+
+    def test_reveal(self):
+        self.page.set_files(self.sample(), ["docs/new"])
+        widget(self.page, QLineEdit, "searchEdit").setText("zeta")
+        QTest.qWait(300)
+        self.page.reveal("docs/new")
+        self.assertEqual(
+            widget(self.page, QLineEdit, "searchEdit").text(), ""
+        )
+        (row,) = self.view.selectionModel().selectedRows()
+        self.assertEqual(row.data(SEARCH_ROLE), "docs/new")
+        self.assertTrue(self.view.isExpanded(row.parent()))
+
+    def drop(self, index, kind=QDropEvent):
+        """Drop a file on a row, or below all rows with ``None``."""
+        if index is None:
+            place = self.view.viewport().rect().bottomLeft() + QPoint(9, -5)
+        else:
+            place = self.view.visualRect(index).center()
+        self.mime = QMimeData()
+        self.mime.setUrls([QUrl.fromLocalFile("/x/new.txt")])
+        place = self.view.viewport().mapTo(self.page, place)
+        event = kind(
+            place if kind is QDragMoveEvent else QPointF(place),
+            Qt.DropAction.CopyAction,
+            self.mime,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        if kind is QDragMoveEvent:
+            self.page.dragMoveEvent(event)
+        else:
+            self.page.dropEvent(event)
+
+    def test_drop_on_a_folder(self):
+        indices = self.show_folders()
+        top, into = [], []
+        self.page.sources_dropped.connect(top.append)
+        self.page.upload_into_wanted.connect(lambda *a: into.append(a))
+        label = widget(self.page, QLabel, "selectionLabel")
+        self.drop(indices["docs/new"], QDragMoveEvent)
+        self.assertEqual(label.text(), 'Upload to "docs/new"')
+        self.page.dragLeaveEvent(QDragLeaveEvent())
+        self.assertEqual(label.text(), "")
+        self.drop(indices["docs/new"], QDragMoveEvent)
+        self.drop(indices["docs/new"])
+        self.assertEqual(label.text(), "")
+        self.assertEqual(into, [([Path("/x/new.txt")], "docs/new")])
+        self.drop(indices["docs/a.txt"])
+        self.drop(None)
+        self.assertEqual(top, [[Path("/x/new.txt")]] * 2)
+        self.assertEqual(len(into), 1)
+
+    def test_dragging_does_not_count_the_selection(self):
+        indices = self.show_folders()
+        with patch.object(self.page, "_update_selection_label") as update:
+            for path in ("zeta.txt", "docs/a.txt", "zeta.txt"):
+                self.drop(indices[path], QDragMoveEvent)
+            update.assert_not_called()
+
+    def test_hidden_empty_folders_count(self):
+        self.page.set_files(self.sample(), ["docs/new"])
+        widget(self.page, QLineEdit, "searchEdit").setText("docs/a")
+        QTest.qWait(300)
+        self.view.setCurrentIndex(by_path(self.view.model())["docs"])
+        got = []
+        self.page.delete_wanted.connect(lambda *a: got.append(a))
+        widget(self.page, QPushButton, "deleteButton").click()
+        self.assertEqual(got, [(["docs"], 2)])
 
     def test_delete_without_selection_sends_nothing(self):
         self.page.set_files(self.sample())

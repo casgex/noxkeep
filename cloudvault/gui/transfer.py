@@ -51,15 +51,21 @@ class UploadPage(QWidget):
     back_wanted = Signal()
 
     def __init__(
-        self, existing: set[str], parent: QWidget | None = None
+        self,
+        existing: set[str],
+        into: str = "",
+        parent: QWidget | None = None,
     ) -> None:
-        """Create the page for the names already in the vault."""
+        """Create the page for the names already in the folder ``into``."""
         super().__init__(parent)
         self.setAcceptDrops(True)
         self._existing = set(existing)
         self._sources: list[Path] = []
         layout = QVBoxLayout(self)
-        layout.addWidget(title_label("Upload"))
+        title = "Upload"
+        if into:
+            title = f'Upload to "{escape_text(into)}"'
+        layout.addWidget(title_label(title))
         self.sourcesView = QTreeWidget(self)
         self.sourcesView.setObjectName("sourcesView")
         self.sourcesView.setHeaderLabels(

@@ -598,6 +598,27 @@ class CliWorkflowTest(CliTestCase):
                 self.assertIn("nothing was deleted", err)
                 self.assert_list_ends_with(left, "3 files")
 
+    def test_create_folder(self):
+        self.delete("n\n", "photos/a.txt")  # Work with copies.
+        before = ["--vault", str(self.vault_dir)]
+        code, out, err = self.run_cli(
+            [*before, "create-folder", "photos/new/"], [PASS]
+        )
+        self.assertEqual((code, out, err), (0, "created: photos/new/\n", ""))
+        code, _out, err = self.run_cli(
+            [*before, "create-folder", "photos/new"], [PASS]
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("already in the vault", err)
+        _code, out, _err = self.run_cli([*before, "list"], [PASS])
+        self.assertRegex(out, r"(?m)^     empty {18}photos/new/$")
+        self.assert_list_ends_with(out, "3 files")
+        code, out, err, left = self.delete("y\n", "photos")
+        self.assertIn("3 files (275 B) and 1 empty folder from", err)
+        self.assertIn("deleted: photos/new/\n", out)
+        self.assertIn("\n3 files and 1 empty folder deleted\n", out)
+        self.assertNotIn("photos", left)
+
     def test_delete_without_an_input(self):
         with patch("sys.stdin", None):
             self.assertFalse(_confirmed("Delete?"))

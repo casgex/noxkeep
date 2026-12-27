@@ -26,10 +26,10 @@ from PySide6.QtWidgets import (
 )
 
 from cloudvault._text import (
-    count,
+    amount,
+    count_all,
     delete_question,
     escape_text,
-    format_size,
 )
 from cloudvault.accounts import (
     GOOGLE,
@@ -48,6 +48,7 @@ from cloudvault.errors import (
 from cloudvault.gui.clipboard import CopyState, SecretClipboard
 from cloudvault.gui.connect import ConnectPage
 from cloudvault.gui.files import FilesPage
+from cloudvault.gui.folder import FolderDialog
 from cloudvault.gui.menu import MenuError, add_entry, remove_entry
 from cloudvault.gui.start import (
     CodePage,
@@ -67,12 +68,14 @@ from cloudvault.gui.transfer import (
 from cloudvault.index import IndexEntry
 from cloudvault.keys import load_key_file, to_recovery_code
 from cloudvault.vault import (
+    Listing,
     Report,
     Vault,
+    check_folder_path,
+    choose,
     create_vault,
     open_vault,
     recover_vault,
-    select,
 )
 
 LOCK_AFTER_SECONDS = 600
@@ -171,6 +174,17 @@ def _look_at_access(
     return run
 
 
+def _names_in(listing: Listing, folder: str) -> set[str]:
+    """Return the names of what is directly in ``folder``, "" is the top."""
+    start = f"{folder}/" if folder else ""
+    paths = [entry.path for entry in listing.files] + listing.folders
+    return {
+        path[len(start):].partition("/")[0]
+        for path in paths
+        if path.startswith(start)
+    }
+
+
 def _details(report: Report | None, warnings: list[str]) -> list[str]:
     """Return the lines that need the user's attention."""
     lines = [f"Warning: {escape_text(warning)}" for warning in warnings]
@@ -198,7 +212,9 @@ class MainWindow(QMainWindow):
         self.resize(900, 620)
         self.folder = folder
         self.vault: Vault | None = None
+        # What is in the vault; ``None`` while that is not known.
         self.entries: list[IndexEntry] | None = None
+        self.folders: list[str] = []
         self.task: Task | None = None
         self._lock_after = lock_after
         self._last_use = _now()
@@ -359,6 +375,8 @@ class MainWindow(QMainWindow):
             page = FilesPage()
             page.upload_wanted.connect(lambda: self.show_upload([]))
             page.sources_dropped.connect(self.show_upload)
+            page.upload_into_wanted.connect(self.show_upload)
+            page.folder_wanted.connect(self.ask_folder)
             page.restore_wanted.connect(self.show_restore)
             page.delete_wanted.connect(self.ask_delete)
             page.refresh_wanted.connect(self.refresh)
@@ -377,18 +395,26 @@ class MainWindow(QMainWindow):
         )
         self._outcome = ""
 
-    def show_upload(self, sources: list[Path]) -> None:
-        """Show the screen to choose what to upload."""
-        if self.task is not None or self.vault is None:
-            return
+    def _is_known(self) -> bool:
+        """Return whether the list was read; tell the user if not."""
         if self.entries is None:
             self._files.show_error(
                 "The list of files could not be read. Press Refresh first."
             )
+        return self.entries is not None
+
+    def show_upload(self, sources: list[Path], folder: str = "") -> None:
+        """Show the screen to choose what to upload into ``folder``."""
+        if self.task is not None or self.vault is None:
             return
-        page = UploadPage({e.path.split("/")[0] for e in self.entries})
+        if not self._is_known():
+            return
+        listing = Listing(self.entries, self.folders)
+        page = UploadPage(_names_in(listing, folder), folder)
         page.back_wanted.connect(self.show_files)
-        page.start_wanted.connect(self.upload)
+        page.start_wanted.connect(
+            lambda chosen, again: self.upload(chosen, again, folder)
+        )
         self._form = page
         self._show(page)
         if sources:
@@ -396,14 +422,11 @@ class MainWindow(QMainWindow):
 
     def show_restore(self, paths: list[str] | None) -> None:
         """Show the screen to choose where to restore."""
-        if self.task is not None or not self.entries:
+        if self.task is not None or not (self.entries or self.folders):
             return
-        covered = select(self.entries, paths)
+        chosen = choose(Listing(self.entries, self.folders), paths)
         page = RestorePage(
-            paths,
-            count(len(covered), "file", "files")
-            + ", "
-            + format_size(sum(e.size for e in covered)),
+            paths, amount(chosen.files, len(chosen.empty_folders()))
         )
         page.back_wanted.connect(self.show_files)
         page.start_wanted.connect(self.restore)
@@ -412,14 +435,44 @@ class MainWindow(QMainWindow):
 
     def ask_delete(self, paths: list[str], hidden: int) -> None:
         """Ask before deleting; ``hidden`` files are not on the screen."""
-        if self.task is not None or not self.entries:
+        if self.task is not None or not (self.entries or self.folders):
             return
-        entries = select(self.entries, paths)
+        chosen = choose(Listing(self.entries, self.folders), paths)
         self._ask(
-            delete_question(entries, hidden),
+            delete_question(
+                chosen.files, hidden, len(chosen.empty_folders())
+            ),
             "Delete",
-            lambda: self.delete(entries),
+            lambda: self.delete(chosen),
         )
+
+    def ask_folder(self, place: str) -> None:
+        """Ask for the name of a new folder in ``place``."""
+        if self.task is not None or self.vault is None:
+            return
+        if not self._is_known():
+            return
+        start = f"{place}/" if place else ""
+
+        def check(name: str) -> str:
+            try:
+                check_folder_path(start + name)
+            except ValueError as exc:
+                return f"{describe_error(exc)}."
+            except UnsafePathError:
+                return "This name cannot be used."
+            return ""
+
+        dialog = FolderDialog(
+            place,
+            _names_in(Listing(self.entries, self.folders), place),
+            check,
+            self,
+        )
+        dialog.name_chosen.connect(
+            lambda name: self.create_folder(start + name)
+        )
+        dialog.open()
 
     def _show_result(
         self,
@@ -725,18 +778,63 @@ class MainWindow(QMainWindow):
                 self._files.show_error(describe_error(task.error))
                 self._offer_renewal(task.error, self.refresh, self.show_files)
                 return
-            self.entries = task.result
-            self._files.show_error("")
-            self._files.set_files(task.result)
+            self._set_listing(task.result)
 
         self._start(
             "Reading your vault",
-            lambda control: vault.list_files(control=control),
+            lambda control: vault.list_all(control=control),
             done,
         )
 
-    def upload(self, sources: list[Path], again: bool) -> None:
-        """Upload files and folders."""
+    def _set_listing(self, listing: Listing) -> None:
+        """Show what is in the vault now."""
+        self.entries = listing.files
+        self.folders = listing.folders
+        self._files.show_error("")
+        self._files.set_files(listing.files, listing.folders)
+
+    def _forget_listing(self) -> None:
+        """Do not show a list that may be old, if reading it fails."""
+        self.entries = None
+        self.folders = []
+        self._files.set_unknown()
+
+    def create_folder(self, path: str) -> None:
+        """Make an empty folder in the vault."""
+        if self.vault is None:
+            return
+        vault = self.vault
+
+        def done(task: Task) -> None:
+            error = task.error
+            self.show_files()
+            # The list was not read again, so its warnings still count.
+            self._warnings += [
+                text for text in vault.warnings if text not in self._warnings
+            ]
+            self._files.set_warnings(self._warnings)
+            if error is None:
+                self._set_listing(task.result)
+                self._files.reveal(path)
+                return
+            if isinstance(error, CancelledError) and not error.__cause__:
+                return
+            if not isinstance(error, CancelledError):
+                # Even a refused name mostly means that the list is old.
+                self._forget_listing()
+            self._files.show_error(describe_error(error))
+            self._offer_renewal(error, self.refresh, self.show_files)
+
+        self._start(
+            "Creating a folder",
+            lambda control: vault.create_folder(path, control=control),
+            done,
+        )
+
+    def upload(
+        self, sources: list[Path], again: bool, folder: str = ""
+    ) -> None:
+        """Upload files and folders into ``folder``, "" is the top."""
         vault = self.vault
 
         def done(task: Task) -> None:
@@ -745,7 +843,7 @@ class MainWindow(QMainWindow):
         self._start(
             "Uploading",
             lambda control: vault.upload(
-                sources, again=again, control=control
+                sources, into=folder or None, again=again, control=control
             ),
             done,
         )
@@ -767,20 +865,24 @@ class MainWindow(QMainWindow):
             done,
         )
 
-    def delete(self, entries: list[IndexEntry]) -> None:
-        """Delete files from the vault, after the question."""
+    def delete(self, chosen: Listing) -> None:
+        """Delete files and folders from the vault, after the question."""
         vault = self.vault
 
         def done(task: Task) -> None:
             error = task.error
             details = _details(None, vault.warnings)
-            # If reading the list fails now, the old one must not stay.
-            self.entries = None
-            self._files.set_unknown()
+            self._forget_listing()
             if error is None:
-                number = count(len(task.result.done), "file", "files")
+                number = count_all(
+                    len(chosen.files), len(chosen.empty_folders())
+                )
                 self._show_result(
-                    "Deleted", f"{number} deleted", "", details, True
+                    "Deleted",
+                    f"{number} deleted",
+                    "",
+                    details,
+                    True,
                 )
             elif isinstance(error, CancelledError):
                 problem = describe_error(error) if error.__cause__ else ""
@@ -809,7 +911,9 @@ class MainWindow(QMainWindow):
 
         self._start(
             "Deleting",
-            lambda control: vault.delete(entries, control=control),
+            lambda control: vault.delete(
+                chosen.files, chosen.folders, control=control
+            ),
             done,
         )
 
@@ -823,9 +927,7 @@ class MainWindow(QMainWindow):
             and self._form is not None
         )
         if upload and not back_to_form:
-            # If reading the list fails now, the old one must not stay.
-            self.entries = None
-            self._files.set_unknown()
+            self._forget_listing()
         if error is None:
             report = task.result
             title = f"{word} finished"
@@ -1056,6 +1158,7 @@ class MainWindow(QMainWindow):
         self._clipboard.clear()
         self.vault = None
         self.entries = None
+        self.folders = []
         self._warnings = []
 
     def _end(self) -> None:

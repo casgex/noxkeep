@@ -31,7 +31,7 @@ from cloudvault.errors import RemoteError, TamperedError, VaultStateError
 from cloudvault.index import Index, write_index
 from cloudvault.keys import load_key_file
 from cloudvault.remote import Remote
-from cloudvault.vault import Report, _write_state, recover_vault
+from cloudvault.vault import Listing, Report, _write_state, recover_vault
 
 from tests.test_vault import VaultTestCase
 from tests.test_vault_safety import install_fake_remote
@@ -381,11 +381,11 @@ class TestCliRules(unittest.TestCase):
         mock_vault = Mock()
         mock_vault.warnings = []
 
-        def list_files():
+        def list_all():
             signal.raise_signal(signal.SIGTERM)
             return []
 
-        mock_vault.list_files.side_effect = list_files
+        mock_vault.list_all.side_effect = list_all
         code, _out, _err = self._run_list_with_vault(mock_vault)
         self.assertEqual(code, 143)
         self.assertEqual(signal.getsignal(signal.SIGTERM), handler_before)
@@ -395,11 +395,11 @@ class TestCliRules(unittest.TestCase):
         mock_vault = Mock()
         mock_vault.warnings = []
 
-        def list_files():
+        def list_all():
             signal.raise_signal(signal.SIGHUP)
             return []
 
-        mock_vault.list_files.side_effect = list_files
+        mock_vault.list_all.side_effect = list_all
         code, _out, _err = self._run_list_with_vault(mock_vault)
         self.assertEqual(code, 129)
         self.assertEqual(signal.getsignal(signal.SIGHUP), handler_before)
@@ -411,7 +411,7 @@ class TestCliRules(unittest.TestCase):
 
         mock_vault = Mock()
         mock_vault.warnings = []
-        mock_vault.list_files.return_value = []
+        mock_vault.list_all.return_value = Listing([], [])
         code, _out, _err = self._run_list_with_vault(mock_vault)
         self.assertEqual(code, 0)
         self.assertEqual(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)
@@ -439,7 +439,7 @@ class TestCliRules(unittest.TestCase):
     def test_warning_before_error_and_exit_1(self):
         mock_vault = Mock()
         mock_vault.warnings = ["careful"]
-        mock_vault.list_files.side_effect = TamperedError("bad")
+        mock_vault.list_all.side_effect = TamperedError("bad")
         code, _out, err = self._run_list_with_vault(mock_vault)
         self.assertEqual(code, 1)
         self.assertEqual(err.count("warning: careful"), 1, err)

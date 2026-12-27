@@ -1,6 +1,6 @@
 """Texts of the window. Nothing here needs Qt."""
 
-from cloudvault._text import escape_text
+from cloudvault._text import count, escape_text
 from cloudvault.errors import (
     CancelledError,
     TamperedError,
@@ -27,7 +27,12 @@ def step_text(step: str) -> str:
 def summary(report: Report, *, upload: bool) -> str:
     """Return one line with the numbers of ``report``."""
     if not upload:
-        return f"{len(report.done):,} restored, {len(report.failed):,} failed"
+        number = f"{len(report.done):,}"
+        if report.folders:
+            files = count(len(report.done), "file", "files")
+            folders = count(len(report.folders), "folder", "folders")
+            number = f"{files} and {folders}"
+        return f"{number} restored, {len(report.failed):,} failed"
     return (
         f"{len(report.done):,} uploaded, "
         f"{len(report.unchanged):,} unchanged, "
