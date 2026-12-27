@@ -12,6 +12,105 @@ CloudVault runs on Linux only for now. Windows and macOS do not work.
 
 CloudVault has had no independent security review. Do not use it as the only copy of real files.
 
+## Set up CloudVault
+
+From nothing to a working vault. You do these steps once.
+
+### What you need
+
+| What | Why | Where it comes from |
+|---|---|---|
+| Linux | Windows and macOS do not work yet. | Tested on Fedora 44 with KDE. |
+| Python 3 | CloudVault is written in it. | Part of Fedora. Tested with 3.14. |
+| git | Downloads CloudVault. | Step 1 |
+| rclone 1.75 or newer | Sends the encrypted files to your cloud. | Step 1 |
+| PySide6 | Draws the window. | Step 1 |
+| cryptography | Does the encryption. | Step 2 |
+| A Google Drive or OneDrive account | Keeps the encrypted files. | You need to have one already. |
+| Free disk space | CloudVault makes an encrypted copy of each file before it sends it, one at a time. | At least the size of your largest file. |
+| Paper and a pen | For your recovery code. | |
+
+### Who does what
+
+| CloudVault does | You do |
+|---|---|
+| Makes the key and encrypts your files, with their names and folders. | Install the programs, steps 1 and 2. |
+| Sets up rclone for Google Drive and OneDrive. | Sign in to your cloud in the browser, and agree there. |
+| Shows you each step of making a Google ID. | Make that ID at Google. Only for Google Drive, and only once. |
+| Makes the recovery code. | Choose a passphrase, write the recovery code on paper, and keep both safe. **Nobody can reset them.** |
+| Finds out which files are new or changed when you upload. | Start each upload yourself. There are no automatic uploads yet. |
+| Checks every file when it restores it. | Keep your own files too. The vault must not be the only copy. |
+
+CloudVault never sees the password of your cloud account.
+
+### Step 1: Install the programs
+
+On Fedora, in a terminal:
+
+```sh
+sudo dnf install git rclone python3-pyside6
+```
+
+On another Linux, install the same programs with its own package manager. This has not been tested. `rclone version` shows if yours is new enough.
+
+### Step 2: Get CloudVault
+
+Go to the folder where CloudVault should stay, for example your home folder. Then run these one after the other:
+
+```sh
+git clone https://github.com/casgex/cloudvault.git
+cd cloudvault
+python3 -m venv --system-site-packages .venv
+.venv/bin/pip install -r requirements.txt
+```
+
+The last two lines make a folder `.venv` inside `cloudvault` and put cryptography into it. The rest of your system does not change.
+
+### Step 3: Open the window
+
+Put CloudVault into the start menu, from the same folder:
+
+```sh
+.venv/bin/python -s -m cloudvault.gui --add-to-menu
+```
+
+Now open CloudVault from the start menu, in KDE under Utilities. Without the start menu, this opens it too:
+
+```sh
+.venv/bin/python -s -m cloudvault.gui
+```
+
+### Step 4: Connect your cloud
+
+1. Press **Create a new vault**, then **Connect a cloud account…**
+2. Choose your cloud:
+   - **OneDrive:** your browser opens. Sign in to Microsoft and agree.
+   - **Google Drive:** first make your own ID at Google. The window shows how, on two pages. Then press **Sign in**, sign in to Google in the browser and agree. [Why Google needs this](#google-drive)
+3. Go back to the window. "Place in the cloud" is now filled in, for example `gdrive:cloudvault`. You can leave it like that.
+
+### Step 5: Create the vault
+
+1. Type a new passphrase twice. It needs at least 12 characters; five random words are a good choice.
+2. Press **Create vault**.
+3. The window shows 25 words. This is your recovery code. Write the words on paper, in this order.
+4. Press **I have saved them** and type the two words that the window asks for.
+
+You need the passphrase each time you open the vault. The recovery code opens it if you forget the passphrase or lose this computer. **If you lose both, your files are lost.**
+
+### Step 6: Check that it works
+
+1. Drag a small file into the window and press **Upload**, then **Done**. The file is now in the list.
+2. Select it, press **Restore selected…**, choose an empty folder and press **Restore**.
+3. Open the restored file. If it looks right, your vault works.
+
+On the website of your cloud, you see a folder `cloudvault` with two folders in it, `index` and `objects`. Their files have names like `5997bace….cvlt`. That is right: nobody can read them there. Do not rename, move or delete anything in that folder.
+
+### Other ways
+
+- **You have a vault already:** do steps 1 to 3, then see [On a new computer](#on-a-new-computer).
+- **Another cloud that rclone knows:** connect it with `rclone config` in a terminal first. Then type its place yourself in step 5, for example `mycloud:cloudvault`. Only Google Drive and OneDrive have been tried.
+- **Only the terminal, without the window:** leave out `python3-pyside6` in step 1 and skip steps 3 to 6. Connect your cloud with `rclone config`, then see [Commands](#commands).
+
 ## How it protects files
 
 One master key protects the vault. A new key is made for each file. That file key is locked with a key made from the master key. The key file itself is locked with a passphrase. The passphrase is stretched with Argon2id before it is used. Each encryption also uses fresh random values, so encrypting the same file twice gives different output. The cloud provider can still see the number of files, which stored files are replaced or deleted, and their rounded-up size. A rounded size can still hint at a known file.
@@ -41,32 +140,9 @@ The vault also keeps an encrypted index of the files stored. The index is encryp
 - Do not put the vault folder inside a folder that another program synchronises.
 - If a command says the cloud holds an older or different version of the vault, do not upload again from this folder. Open the vault with `init --recover` in a new vault folder, look at the warnings, and upload missing files again.
 
-## Setup and tests
-
-```sh
-python3 -m venv .venv
-.venv/bin/pip install -r requirements.txt
-.venv/bin/python -m unittest
-```
-
-Tested with Python 3.14.
-
 ## The window
 
-The window needs PySide6. On Fedora:
-
-```sh
-sudo dnf install python3-pyside6
-python3 -m venv --system-site-packages .venv
-```
-
-The second line lets the environment in `.venv` see PySide6. It keeps what is already installed there. Then start the window from the project folder:
-
-```sh
-.venv/bin/python -s -m cloudvault.gui
-```
-
-It uses the same vault as the commands, `~/.local/share/cloudvault`. `--vault FOLDER` chooses another one. The window needs rclone too, as the commands do. It can connect a [OneDrive](#onedrive) or [Google Drive](#google-drive) account by itself; for others, set up rclone first.
+How to install and open it: [Set up CloudVault](#set-up-cloudvault). It uses the same vault as the commands, `~/.local/share/cloudvault`. `--vault FOLDER` chooses another one.
 
 - Drag files or folders into the window, or press Upload. Several things are uploaded together, and Cancel undoes all of them.
 - Upload puts things at the top of the vault. To put them into a folder, drag them onto it (it lights up), or right-click it and choose Upload here…
@@ -81,19 +157,13 @@ It uses the same vault as the commands, `~/.local/share/cloudvault`. `--vault FO
 - A phone paired with KDE Connect can get the copied words, keep them and send them back to the clipboard and its history. To prevent that, turn off sharing passwords in the clipboard settings of KDE Connect.
 - The desktop can remember which folders you opened in file dialogs, and names you copy with Ctrl+C stay on the clipboard after locking.
 
-To open it from the start menu, run this once from the project folder:
-
-```sh
-.venv/bin/python -s -m cloudvault.gui --add-to-menu
-```
-
-It appears as CloudVault, in KDE under Utilities. With `--vault FOLDER` the entry opens that vault. The entry belongs to this project folder: run the command again after you move the folder. `--remove-from-menu` takes the entry out again; the vault stays as it is. Do this before you delete the project folder or PySide6.
+The entry in the start menu comes from `--add-to-menu`, see [step 3](#step-3-open-the-window). With `--vault FOLDER` the entry opens that vault. The entry belongs to this project folder: run the command again after you move the folder. `--remove-from-menu` takes the entry out again; the vault stays as it is. Do this before you delete the project folder or PySide6.
 
 Tested with PySide6 6.11 on Fedora with KDE.
 
 ## Commands
 
-The commands need rclone. Tested with rclone version 1.76.1. For a real cloud account, set up the target first with `rclone config`; see [Google Drive](#google-drive) for an example. Run the commands from the project folder.
+The commands need rclone, see [Set up CloudVault](#set-up-cloudvault). Tested with rclone version 1.76.1. An account that you connected in the window works here too. Otherwise set it up with `rclone config`; see [Google Drive](#google-drive) for an example. Run the commands from the project folder.
 
 First try with a local folder. No cloud account is involved:
 
@@ -209,7 +279,9 @@ If Google says that the client was deleted, restore it first, see [Google Drive]
 
 ## On a new computer
 
-Use `init --recover` to open the same vault on a new computer. Use the same target as the original vault; for Google Drive, connect the account with the same [client ID](#google-drive). Enter the recovery code, then choose a new passphrase. Run it from the project folder:
+First do steps 1 to 3 of [Set up CloudVault](#set-up-cloudvault). In the window, choose "Open an existing vault with its recovery code". Connect the same account and use the same place in the cloud as before; for Google Drive, use the same [client ID](#google-drive). Enter the recovery code, then choose a new passphrase.
+
+With the command, run `init --recover` from the project folder:
 
 ```sh
 .venv/bin/python -m cloudvault --vault ~/cloudvault-test/new-vault init --remote ~/cloudvault-test/cloud --recover
@@ -220,6 +292,12 @@ It first asks for the recovery code. Then it asks for the new passphrase twice.
 - Type the 25 words in their order. The commands also take them in several lines. The first four letters of a word are enough, and capitals do not matter. If a word is not on the list, the message says which one, for example "word 7".
 - Vaults made with an older version have a code of 14 groups, such as `K7QM-…`. It keeps working, in the window and in the commands.
 - The words are not a crypto wallet. Never type them into a wallet or on a website.
+
+## Tests
+
+```sh
+.venv/bin/python -m unittest
+```
 
 ## Use from Python
 
