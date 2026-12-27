@@ -34,7 +34,9 @@ try:
 except ImportError as exc:
     raise unittest.SkipTest("PySide6 is missing") from exc
 
+import cloudvault.accounts as accounts
 import cloudvault.gui.app as app_module
+import cloudvault.gui.connect as connect_module
 import cloudvault.vault as vault_module
 from cloudvault.control import Control
 from cloudvault.errors import RemoteError
@@ -427,8 +429,9 @@ class PretendSignIn:
 
     latest = None
 
-    def __init__(self):
+    def __init__(self, *args):
         PretendSignIn.latest = self
+        self.args = args
         self.url = ""
         self.drives = []
         self.chosen = []
@@ -485,7 +488,110 @@ class Connect(WindowTestCase):
         self.assertIsNone(window.task)
         self.press(window, "onedriveButton")
         self.assertIsNotNone(window.task)
+        self.assertEqual(PretendSignIn.latest.args, (accounts.ONEDRIVE,))
         return window, PretendSignIn.latest
+
+    def google(self):
+        """Return a window at the last step of the guide for Google."""
+        window = self.window()
+        window.show_setup(False)
+        self.press(window, "connectButton")
+        self.press(window, "googleButton")
+        self.type_in(window, "clientIdEdit", " made-up-id ")
+        self.type_in(window, "clientSecretEdit", "made-up-secret")
+        self.press(window, "nextButton")
+        return window
+
+    def test_google(self):
+        window = self.google()
+        self.press(window, "signInButton")
+        sign_in = PretendSignIn.latest
+        self.assertEqual(
+            sign_in.args, (accounts.GOOGLE, "made-up-id", "made-up-secret")
+        )
+        self.assertEqual(self.view(window), 1)
+        sign_in.error = RemoteError("not switched on")
+        sign_in.end.set()
+        self.wait(lambda: window.task is None)
+        # The values are still there for another attempt.
+        self.assertEqual(self.view(window), 4)
+        self.assertEqual(window.page.error_banner.text(), "Not switched on")
+        self.press(window, "signInButton")
+        second = PretendSignIn.latest
+        self.assertIsNot(sign_in, second)
+        self.assertEqual(second.args, sign_in.args)
+        second.end.set()
+        self.wait_page(window, SetupPage)
+
+    def test_pages_of_google(self):
+        window = self.google()
+        self.press(window, "apiPageButton")
+        self.press(window, "apiBackButton")
+        self.press(window, "idPageButton")
+        self.assertEqual(
+            self.opened, [connect_module.API_PAGE, connect_module.ID_PAGE]
+        )
+        self.assertEqual(window.page.error_banner.text(), "")
+        self.browser_works = False
+        self.press(window, "idPageButton")
+        self.assertEqual(self.view(window), 3)
+        self.assertIn("could not", window.page.error_banner.text())
+
+    def test_google_for_a_recovery(self):
+        for recover in (False, True):
+            window = self.window()
+            window.show_setup(recover)
+            self.press(window, "connectButton")
+            self.press(window, "googleButton")
+            self.assertEqual(
+                "Use the ID that made" in self.text(window, "idLabel"), recover
+            )
+
+    def test_long_time_at_the_sign_in_page(self):
+        window, sign_in = self.connecting()
+        form = window._form
+        window._lock_timer.setInterval(50)
+        QTest.qWait(250)
+        self.assertEqual(form.passphrase_edit.text(), "typed before")
+        window._lock_after = 0.2
+        self.wait(lambda: not form.passphrase_edit.text())
+        window._lock_after = 600
+        self.assertEqual(self.view(window), 1)
+        self.assertIsNotNone(window.task)
+        sign_in.end.set()
+        self.assertIs(self.wait_page(window, SetupPage), form)
+
+    def test_long_time_at_google(self):
+        """The guide stays, but nothing secret stays in the form."""
+        for recover in (False, True):
+            with self.subTest(recover):
+                window = self.window()
+                window.show_setup(recover)
+                form = window.page
+                form.target_box.setCurrentText("gdrive:elsewhere")
+                fields = [form.passphrase_edit, form.repeat_edit]
+                if recover:
+                    fields.append(form.code_edit)
+                for field in fields:
+                    field.setText("typed before")
+                self.press(window, "connectButton")
+                self.press(window, "googleButton")
+                self.type_in(window, "clientSecretEdit", "made-up-secret")
+                window._lock_after = 0.2
+                window._lock_timer.setInterval(50)
+                self.wait(lambda: not form.passphrase_edit.text())
+                window._lock_after = 600
+                self.assertEqual({field.text() for field in fields}, {""})
+                self.assertEqual(self.view(window), 3)
+                self.assertEqual(
+                    window.page.client_secret_edit.text(), "made-up-secret"
+                )
+                self.press(window, "idBackButton")
+                self.press(window, "backButton")
+                self.assertIs(window.page, form)
+                self.assertEqual(
+                    form.target_box.currentText(), "gdrive:elsewhere"
+                )
 
     def view(self, window):
         return window.page.views.currentIndex()

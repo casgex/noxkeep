@@ -21,6 +21,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
@@ -29,13 +30,11 @@ from cloudvault.errors import RemoteError
 
 SIGN_IN_SECONDS = 15 * 60
 _CALL_SECONDS = 120
-_KIND = "onedrive"
 # The first rclone that tells the address for the browser.
 _OLDEST = (1, 75)
 # The files of the user. Without this, rclone also asks for files that
 # others share with the user and for SharePoint sites.
 _SCOPES = "Files.ReadWrite offline_access"
-_KEPT = ("access_scopes", "token", "drive_id", "drive_type")
 # rclone always uses this port.
 _PORT = 53682
 _ADDRESS = f"http://127.0.0.1:{_PORT}/auth?state="
@@ -50,6 +49,37 @@ _PAGE = (
     "{{ else }}<h1>The sign-in did not work</h1>"
     "<p>Go back to CloudVault and try again.</p>{{ end }}"
     "</body></html>"
+)
+
+
+@dataclass(frozen=True)
+class _Cloud:
+    """What rclone must know about one kind of account."""
+
+    kind: str
+    # The name of the first account of this kind.
+    name: str
+    parameters: dict[str, str]
+    # What to answer to the questions of rclone.
+    answers: dict[str, str]
+    # The settings of a finished account.
+    kept: tuple[str, ...]
+
+
+ONEDRIVE = _Cloud(
+    "onedrive",
+    "onedrive",
+    {"access_scopes": _SCOPES},
+    {"config_type": "onedrive", "config_drive_ok": "true"},
+    ("access_scopes", "token", "drive_id", "drive_type"),
+)
+# With this scope, rclone only reaches files that it created itself.
+GOOGLE = _Cloud(
+    "drive",
+    "gdrive",
+    {"scope": "drive.file"},
+    {"config_change_team_drive": "false"},
+    ("client_id", "client_secret", "scope", "token"),
 )
 
 
@@ -196,7 +226,24 @@ def _another() -> RemoteError:
     )
 
 
-def _explain(text: str) -> RemoteError:
+def _explain_google(text: str) -> str:
+    """Return what a refusal by Google means, or "" if it is unknown."""
+    if "invalid_client" in text or "unauthorized_client" in text:
+        return (
+            "Google did not accept the client ID or the client secret; "
+            "check that both are complete and belong together"
+        )
+    if "accessNotConfigured" in text or "SERVICE_DISABLED" in text:
+        return (
+            "the Google Drive API is not switched on for this ID; switch it "
+            "on, wait a few minutes and sign in again"
+        )
+    if "insufficientPermissions" in text:
+        return "Google gave no access to Drive; sign in again and agree to it"
+    return ""
+
+
+def _explain(text: str, cloud: _Cloud = ONEDRIVE) -> RemoteError:
     """Return the error for a message of rclone."""
     if "address already in use" in text:
         return _another()
@@ -214,6 +261,8 @@ def _explain(text: str) -> RemoteError:
             "the sign-in was not completed in the browser"
             + (f" ({found[1]})" if found else "")
         )
+    if cloud is GOOGLE and (known := _explain_google(text)):
+        return RemoteError(known)
     if "Failed to query root for drive" in text:
         return RemoteError(
             "this drive cannot be used; sign in again and take another one, "
@@ -304,7 +353,7 @@ def _second_address_taken() -> Iterator[None]:
     Microsoft sends the browser to "localhost". That can also mean ::1,
     where rclone does not listen, and where another user of the computer
     could catch the code. The socket never listens, so the browser goes on
-    to 127.0.0.1.
+    to 127.0.0.1. Google always sends it there.
     """
     with contextlib.ExitStack() as stack:
         try:
@@ -327,26 +376,57 @@ def _private_place() -> str | None:
     return None
 
 
-def _free_name(taken: list[str]) -> str:
-    """Return a name for the new account that is not used yet."""
+def _free_name(first: str, taken: list[str]) -> str:
+    """Return ``first``, or with a number if that is used already."""
     used = {name.casefold() for name in taken}
-    name = _KIND
+    name = first
     number = 2
     while name in used:
-        name = f"{_KIND}{number}"
+        name = f"{first}{number}"
         number += 1
     return name
 
 
+def _check_id(client_id: str, client_secret: str) -> None:
+    """Raise if these cannot be a client ID and its secret from Google.
+
+    Other characters could also add lines to the settings of rclone.
+    """
+    if not re.fullmatch(
+        r"[A-Za-z0-9._-]+\.apps\.googleusercontent\.com", client_id
+    ):
+        raise RemoteError(
+            "this is not a client ID of Google; it ends with "
+            ".apps.googleusercontent.com"
+        )
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", client_secret) or (
+        client_secret.endswith(".apps.googleusercontent.com")
+    ):
+        raise RemoteError(
+            "this is not a client secret of Google; copy it again, without "
+            "spaces"
+        )
+
+
 class SignIn:
-    """One attempt to connect a OneDrive account.
+    """One attempt to connect an account.
 
     ``run`` does the work in a second thread. The window looks at
     ``url`` and ``drives`` and answers with ``choose``.
     """
 
-    def __init__(self) -> None:
-        """Prepare the attempt."""
+    def __init__(
+        self,
+        cloud: _Cloud = ONEDRIVE,
+        client_id: str = "",
+        client_secret: str = "",
+    ) -> None:
+        """Prepare the attempt; Google needs an ID and its secret."""
+        self._cloud = cloud
+        self._parameters = dict(cloud.parameters)
+        if cloud is GOOGLE:
+            self._parameters["client_id"] = client_id
+            self._parameters["client_secret"] = client_secret
         # The address for the browser, while rclone waits for the sign-in.
         self.url = ""
         # Id and text of each drive, while one must be chosen.
@@ -363,6 +443,11 @@ class SignIn:
         """Connect the account; return its name in rclone."""
         control.begin()
         try:
+            if self._cloud is GOOGLE:
+                _check_id(
+                    self._parameters["client_id"],
+                    self._parameters["client_secret"],
+                )
             # Better now than after the sign-in.
             _check_version(control)
             _names(control)
@@ -379,7 +464,7 @@ class SignIn:
                 with _Rclone(folder, None, control) as real:
                     return self._save(real, account, control)
         except _RefusedError as exc:
-            raise _explain(str(exc)) from None
+            raise _explain(str(exc), self._cloud) from None
         finally:
             self.url = ""
             self.drives = []
@@ -388,14 +473,14 @@ class SignIn:
     def _sign_in(self, rclone: _Rclone) -> dict[str, str]:
         """Sign in and return the settings of the new account."""
         parameters = {
-            "access_scopes": _SCOPES,
+            **self._parameters,
             "config_auth_no_browser": "true",
             "config_template": _PAGE,
         }
-        answers = {"config_type": "onedrive", "config_drive_ok": "true"}
+        answers = self._cloud.answers
         order: dict[str, Any] = {
             "name": "new",
-            "type": _KIND,
+            "type": self._cloud.kind,
             "parameters": parameters,
             "opt": {"nonInteractive": True},
         }
@@ -404,7 +489,7 @@ class SignIn:
             if not reply.get("State"):
                 break
             if reply.get("Error"):
-                raise _explain(str(reply["Error"]))
+                raise _explain(str(reply["Error"]), self._cloud)
             option = reply.get("Option") or {}
             question = option.get("Name")
             seconds: float = _CALL_SECONDS
@@ -431,9 +516,12 @@ class SignIn:
             reply = rclone.call("config/update", order, seconds, meanwhile)
             self.url = ""
         found = rclone.call("config/get", {"name": "new"})
-        account = {key: found.get(key) for key in _KEPT}
+        account = {key: found.get(key) for key in self._cloud.kept}
         if not all(isinstance(v, str) and v for v in account.values()):
             raise RemoteError("the account could not be connected")
+        if self._cloud is GOOGLE:
+            # A sign-in also works while the Drive API is switched off.
+            rclone.call("operations/list", {"fs": "new:", "remote": ""})
         return account
 
     def _find_url(self, rclone: _Rclone) -> None:
@@ -459,19 +547,18 @@ class SignIn:
             raise RemoteError("unknown drive")
         return self._chosen
 
-    @staticmethod
     def _save(
-        rclone: _Rclone, account: dict[str, str], control: Control
+        self, rclone: _Rclone, account: dict[str, str], control: Control
     ) -> str:
         """Add the account to the real settings of rclone."""
         # rclone would replace an account with the same name.
-        name = _free_name(_names(control))
+        name = _free_name(self._cloud.name, _names(control))
         control.commit()
         rclone.call(
             "config/create",
             {
                 "name": name,
-                "type": _KIND,
+                "type": self._cloud.kind,
                 "parameters": account,
                 "opt": {"nonInteractive": True},
             },

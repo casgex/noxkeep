@@ -6,7 +6,7 @@ CloudVault encrypts files on this computer before they go to a cloud provider. T
 
 ## Status
 
-Encryption, the encrypted index, upload with rclone, the commands and a window exist. The automatic tests use local folders as the target. A small trial with Google Drive also worked: create a vault, upload two small files, restore them and open the vault again with the recovery code. The window was used for a small trial with OneDrive, see [OneDrive](#onedrive). Large files, many files and interrupted uploads have not been tried with a real cloud account.
+Encryption, the encrypted index, upload with rclone, the commands and a window exist. The automatic tests use local folders as the target. A small trial with Google Drive also worked: create a vault, upload two small files, restore them and open the vault again with the recovery code. The window was used for small trials with [OneDrive](#onedrive) and [Google Drive](#google-drive). Large files, many files and interrupted uploads have not been tried with a real cloud account.
 
 CloudVault runs on Linux only for now. Windows and macOS do not work.
 
@@ -66,7 +66,7 @@ The second line lets the environment in `.venv` see PySide6. It keeps what is al
 .venv/bin/python -s -m cloudvault.gui
 ```
 
-It uses the same vault as the commands, `~/.local/share/cloudvault`. `--vault FOLDER` chooses another one. The window needs rclone too, as the commands do. It can connect a [OneDrive](#onedrive) account by itself; for others, set up rclone first.
+It uses the same vault as the commands, `~/.local/share/cloudvault`. `--vault FOLDER` chooses another one. The window needs rclone too, as the commands do. It can connect a [OneDrive](#onedrive) or [Google Drive](#google-drive) account by itself; for others, set up rclone first.
 
 - Drag files or folders into the window, or press Upload. Several things are uploaded together, and Cancel undoes all of them.
 - A file or folder with a name that is already at the top of the vault replaces or updates that one, even if it comes from another place. The upload screen shows this before it starts.
@@ -132,28 +132,32 @@ The automatic tests use a stand-in for Microsoft. In a small trial with a real O
 
 ## Google Drive
 
-rclone's own shared client ID for Google Drive is being retired during 2026, so make your own first. The full steps are in the [rclone guide](https://rclone.org/drive/#making-your-own-client-id). In short, in the [Google Cloud Console](https://console.cloud.google.com/):
+Google wants to know which program asks for access. rclone's own shared client ID is being retired during 2026, and Google does not allow open source programs to bring one along. So you make your own ID, once.
 
-1. Create a project and enable the Google Drive API.
-2. Set up the consent screen with the audience "External".
-3. Under "Data Access", add the scope `https://www.googleapis.com/auth/drive.file`. With it, rclone can only reach files it created itself.
-4. Under "Audience", add your own Google account as a test user, or publish the app.
-5. Create an OAuth client of the type "Desktop app" and note the client ID and client secret.
+In the window, choose "Connect a cloud account…" and "Google Drive". Two pages show the steps: make the ID, switch on the Google Drive API, and sign in. The window then fills in the place, for example `gdrive:cloudvault`. This needs rclone 1.75 or newer.
 
-Then run `rclone config`, make a new remote called `gdrive` of the type Google Drive, enter the client ID and secret, and choose the scope `drive.file`. After that, create the vault:
+The guide uses the [Personal mode](https://support.google.com/cloud/answer/15544987) of Google, for programs that only you use. Such an ID works only with the Google account that made it. It needs no publishing, no test users and no verification, and the sign-in does not end after a week.
+
+Without the window, make the ID in the same way, then run `rclone config` in a terminal. Make a new remote called `gdrive` of the type Google Drive, enter the client ID and secret, and choose the scope `drive.file`.
+After that, create the vault:
 
 ```sh
 .venv/bin/python -m cloudvault init --remote gdrive:cloudvault
 ```
 
-- While the Google app is in "Testing", the sign-in expires after a week. Renew it with `rclone config reconnect gdrive:`.
-- rclone keeps the access to your account in its configuration file, usually `~/.config/rclone/rclone.conf`. Never share that file. `rclone config` also shows the client secret and the access token on the screen.
-- Do not delete the Google Cloud project, and keep using the same client ID. With the scope `drive.file`, rclone cannot see files made with another client ID.
+- With the scope `drive.file`, rclone can only reach files it created itself, with this ID. **If the ID is gone, rclone cannot see the vault any more**, not even after a new sign-in with another ID. So never delete the ID or its Google Cloud project.
+- On a new computer, use the same ID again. Google shows a client secret only once; if you do not have it any more, open the ID under [Clients](https://console.cloud.google.com/auth/clients) and press "Add secret". The window shows these steps when you open an existing vault.
+- Google deletes an ID that was not used for 6 months. It sends an email 30 days before. An upload or a restore now and then should prevent this; a deleted ID can usually be restored for 30 days. The files stay in your Google Drive in any case: you can download the vault folder on the website of Google Drive.
+- An ID from before, whose Google app is in "Testing", works too, but its sign-in ends after a week. Renew it with `rclone config reconnect gdrive:`. A new ID does not see the files of the old one.
+- rclone keeps the access and the client secret in its configuration file, usually `~/.config/rclone/rclone.conf`. Never share that file. `rclone config` also shows them on the screen.
+- You can take the access back in your Google account. If you cancel in the window, also close the sign-in page in the browser; if you had agreed there already, take the access back too.
 - Do not rename, move or delete anything inside the cloud folder.
+
+The automatic tests use a stand-in for Google. In a small trial with the real Google, the guide in the window, creating a vault and an upload worked.
 
 ## On a new computer
 
-Use `init --recover` to open the same vault on a new computer. Use the same target as the original vault. Enter the recovery code, then choose a new passphrase. Run it from the project folder:
+Use `init --recover` to open the same vault on a new computer. Use the same target as the original vault; for Google Drive, connect the account with the same [client ID](#google-drive). Enter the recovery code, then choose a new passphrase. Run it from the project folder:
 
 ```sh
 .venv/bin/python -m cloudvault --vault ~/cloudvault-test/new-vault init --remote ~/cloudvault-test/cloud --recover

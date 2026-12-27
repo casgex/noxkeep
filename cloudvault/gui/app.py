@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
 )
 
 from cloudvault._text import escape_text
-from cloudvault.accounts import SignIn
+from cloudvault.accounts import GOOGLE, ONEDRIVE, SignIn
 from cloudvault.control import Control
 from cloudvault.errors import CancelledError, UnsafePathError
 from cloudvault.gui.connect import ConnectPage
@@ -255,9 +255,17 @@ class MainWindow(QMainWindow):
 
     def show_connect(self) -> None:
         """Show the screen to connect a cloud account."""
-        page = ConnectPage()
+        page = ConnectPage(existing=self._form.recover)
         page.back_wanted.connect(lambda: self._show(self._form))
-        page.start_wanted.connect(self.connect_account)
+        page.start_wanted.connect(
+            lambda: self.connect_account(SignIn(ONEDRIVE))
+        )
+        page.google_wanted.connect(
+            lambda number, secret: self.connect_account(
+                SignIn(GOOGLE, number, secret)
+            )
+        )
+        page.page_wanted.connect(self._open_page)
         page.cancel_wanted.connect(self.cancel)
         page.browser_wanted.connect(self._open_browser)
         page.drive_chosen.connect(self._choose_drive)
@@ -425,13 +433,13 @@ class MainWindow(QMainWindow):
         if self.task is not None:
             self.task.control.skip_clean_up()
 
-    def connect_account(self) -> None:
+    def connect_account(self, sign_in: SignIn) -> None:
         """Sign in to a cloud account in the browser."""
         if self.task is not None:
             return
         page = self.page
         page.show_waiting()
-        self._sign_in = SignIn()
+        self._sign_in = sign_in
 
         def done(task: Task) -> None:
             self._sign_in = None
@@ -443,11 +451,19 @@ class MainWindow(QMainWindow):
                 self._show(self._form)
                 self._form.use_account(task.result)
 
-        self._start("", self._sign_in.run, done)
+        self._start("", sign_in.run, done)
 
     def _open_browser(self, url: str) -> None:
         """Open the sign-in in the browser of the user."""
         self.page.set_browser_opened(QDesktopServices.openUrl(QUrl(url)))
+
+    def _open_page(self, url: str) -> None:
+        """Open a page of Google that the guide needs."""
+        if not QDesktopServices.openUrl(QUrl(url)):
+            self.page.show_problem(
+                "The browser could not be opened. Copy the page address "
+                "into a browser."
+            )
 
     def _choose_drive(self, drive: str) -> None:
         """Go on with the chosen drive of the account."""
@@ -676,9 +692,15 @@ class MainWindow(QMainWindow):
         Returns whether an open vault was locked.
         """
         was_open = self.vault is not None
-        if self.task is not None:
+        unused = _now() - self._last_use >= self._lock_after
+        if isinstance(self.page, ConnectPage):
+            # Making an ID or signing in can take longer than this.
+            if unused:
+                self._last_use = _now()
+                self._form.forget_secrets()
+        elif self.task is not None:
             self._last_use = _now()
-        elif _now() - self._last_use >= self._lock_after:
+        elif unused:
             self._last_use = _now()
             if isinstance(self.page, CodePage):
                 # Lock only if the code is shown again afterwards.

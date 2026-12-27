@@ -21,7 +21,8 @@ try:
 except ImportError as exc:
     raise unittest.SkipTest("PySide6 is missing") from exc
 
-from cloudvault.gui.connect import ConnectPage
+from cloudvault.gui import connect
+from cloudvault.gui.connect import API_PAGE, ID_PAGE, IDS_PAGE, ConnectPage
 
 app = QApplication.instance() or QApplication([])
 
@@ -34,14 +35,28 @@ def widget(page, cls, name):
 
 
 INTRO = (
-    "You sign in to Microsoft in your browser. CloudVault never sees "
-    "your password.\n\n"
-    "Microsoft asks if rclone may read and change all files in your "
-    "OneDrive. rclone is the program that CloudVault uses for the "
-    "transfer. CloudVault only uses the folder you choose for the "
-    "vault.\n\n"
-    "rclone keeps the access in its settings on this computer. You "
-    "can take it back at any time in your Microsoft account."
+    "You sign in to your cloud in your browser. CloudVault never "
+    "sees your password.\n\n"
+    "rclone is the program that CloudVault uses for the transfer. "
+    "It keeps the access in its settings on this computer. You can "
+    "take the access back at any time in your Microsoft or Google "
+    "account."
+)
+ONEDRIVE_LABEL = (
+    "Ready after one sign-in. Microsoft asks if rclone may read and "
+    "change all files in your OneDrive. CloudVault only uses the "
+    "folder you choose for the vault."
+)
+GOOGLE_LABEL = (
+    "Needs an ID of your own from Google first; the next pages "
+    "show how. rclone can then only reach files that it created "
+    "itself."
+)
+GOOGLE_WAIT_TEXT = (
+    "Your browser opens now. Sign in there and agree. Then come "
+    "back to this window.\n\n"
+    "If Google shows an error instead, press Cancel and check the "
+    "client ID."
 )
 DRIVE_TEXT = (
     "Your account has several drives. Take the one called OneDrive, "
@@ -70,6 +85,13 @@ class ConnectPageTests(unittest.TestCase):
         getattr(self.page, name).connect(lambda *a: got.append(a))
         return got
 
+    def step2(self, client_id="abc", client_secret="xyz"):
+        """Go through step 1 of Google."""
+        widget(self.page, QPushButton, "googleButton").click()
+        widget(self.page, QLineEdit, "clientIdEdit").setText(client_id)
+        widget(self.page, QLineEdit, "clientSecretEdit").setText(client_secret)
+        widget(self.page, QPushButton, "nextButton").click()
+
     # Initial / choice view
 
     def test_initial_view_title_and_intro(self):
@@ -84,6 +106,9 @@ class ConnectPageTests(unittest.TestCase):
     def test_initial_banner_hidden(self):
         self.assertTrue(self.banner().isHidden())
 
+    def test_banner_is_outside_views(self):
+        self.assertFalse(self.views().isAncestorOf(self.banner()))
+
     def test_onedrive_and_back_buttons(self):
         self.assertEqual(
             widget(self.page, QPushButton, "onedriveButton").text(),
@@ -96,6 +121,20 @@ class ConnectPageTests(unittest.TestCase):
         widget(self.page, QPushButton, "backButton").click()
         self.assertEqual(start, [()])
         self.assertEqual(back, [()])
+
+    def test_view0_google_button_and_labels(self):
+        self.assertEqual(
+            widget(self.page, QPushButton, "googleButton").text(),
+            "Google Drive")
+        self.assertEqual(
+            widget(self.page, QLabel, "onedriveLabel").text(),
+            ONEDRIVE_LABEL)
+        self.assertEqual(
+            widget(self.page, QLabel, "googleLabel").text(), GOOGLE_LABEL)
+
+    def test_google_button_shows_view3(self):
+        widget(self.page, QPushButton, "googleButton").click()
+        self.assertEqual(self.views().currentIndex(), 3)
 
     def test_waiting_widgets_initial_state(self):
         self.assertEqual(
@@ -122,6 +161,201 @@ class ConnectPageTests(unittest.TestCase):
             widget(self.page, QPushButton, "cancelDriveButton").text(),
             "Cancel")
 
+    # View 3: step 1 of Google
+
+    def test_view3_texts(self):
+        widget(self.page, QPushButton, "googleButton").click()
+        self.assertEqual(self.views().currentIndex(), 3)
+        self.assertEqual(
+            widget(self.page, QLabel, "idLabel").text(), connect.NEW_ID)
+        self.assertEqual(
+            widget(self.page, QPushButton, "idPageButton").text(),
+            "Open Google's page")
+        self.assertEqual(
+            widget(self.page, QPushButton, "nextButton").text(), "Next")
+        self.assertEqual(
+            widget(self.page, QPushButton, "idBackButton").text(),
+            "Back")
+
+    def test_existing_vault_needs_its_own_id(self):
+        """With a new ID, rclone would not see the vault."""
+        self.page.close()
+        self.page = ConnectPage(existing=True)
+        got = self.collect("page_wanted")
+        widget(self.page, QPushButton, "googleButton").click()
+        text = widget(self.page, QLabel, "idLabel").text()
+        self.assertIn("Use the ID that made the vault", text)
+        self.assertNotIn("new project", text)
+        widget(self.page, QPushButton, "idPageButton").click()
+        self.assertEqual(got, [(IDS_PAGE,)])
+        self.assertEqual(
+            widget(self.page, QLineEdit, "idAddressEdit").text(), IDS_PAGE)
+
+    def test_texts_name_the_buttons_of_google(self):
+        for text, words in (
+            (connect.NEW_ID, ("Desktop app", "Continue", "Never delete")),
+            (connect.OLD_ID, ("Add secret",)),
+            (connect.API, ("Enable", "already")),
+        ):
+            for word in words:
+                self.assertIn(word, text)
+            for line in text.splitlines():
+                self.assertNotIn("  ", line)
+
+    def test_id_page_button_sends_id_page(self):
+        got = self.collect("page_wanted")
+        widget(self.page, QPushButton, "googleButton").click()
+        widget(self.page, QPushButton, "idPageButton").click()
+        self.assertEqual(got, [(ID_PAGE,)])
+
+    def test_id_address_edit_is_read_only_and_shows_id_page(self):
+        widget(self.page, QPushButton, "googleButton").click()
+        edit = widget(self.page, QLineEdit, "idAddressEdit")
+        self.assertEqual(edit.text(), ID_PAGE)
+        self.assertTrue(edit.isReadOnly())
+        self.assertEqual(edit.cursorPosition(), 0)
+
+    def test_client_secret_echo_is_password(self):
+        widget(self.page, QPushButton, "googleButton").click()
+        edit = widget(self.page, QLineEdit, "clientSecretEdit")
+        self.assertEqual(
+            edit.echoMode(), QLineEdit.EchoMode.Password)
+
+    def test_next_enabled_only_with_non_white_space(self):
+        widget(self.page, QPushButton, "googleButton").click()
+        id_edit = widget(self.page, QLineEdit, "clientIdEdit")
+        secret_edit = widget(self.page, QLineEdit, "clientSecretEdit")
+        next_button = widget(self.page, QPushButton, "nextButton")
+        id_edit.setText("")
+        secret_edit.setText("")
+        self.assertFalse(next_button.isEnabled())
+        id_edit.setText("abc")
+        self.assertFalse(next_button.isEnabled())
+        secret_edit.setText("   ")
+        self.assertFalse(next_button.isEnabled())
+        id_edit.setText("   ")
+        secret_edit.setText("xyz")
+        self.assertFalse(next_button.isEnabled())
+        id_edit.setText("abc")
+        self.assertTrue(next_button.isEnabled())
+        id_edit.setText("  abc  ")
+        secret_edit.setText("\txyz\n")
+        self.assertTrue(next_button.isEnabled())
+        id_edit.setText("")
+        self.assertFalse(next_button.isEnabled())
+        id_edit.setText("abc")
+        secret_edit.setText("")
+        self.assertFalse(next_button.isEnabled())
+
+    def test_next_button_shows_view4(self):
+        self.step2()
+        self.assertEqual(self.views().currentIndex(), 4)
+
+    def test_id_back_shows_view0_and_keeps_fields(self):
+        widget(self.page, QPushButton, "googleButton").click()
+        widget(self.page, QLineEdit, "clientIdEdit").setText("keep-id")
+        widget(self.page, QLineEdit, "clientSecretEdit").setText(
+            "keep-secret")
+        widget(self.page, QPushButton, "idBackButton").click()
+        self.assertEqual(self.views().currentIndex(), 0)
+        widget(self.page, QPushButton, "googleButton").click()
+        self.assertEqual(self.views().currentIndex(), 3)
+        self.assertEqual(
+            widget(self.page, QLineEdit, "clientIdEdit").text(),
+            "keep-id")
+        self.assertEqual(
+            widget(self.page, QLineEdit, "clientSecretEdit").text(),
+            "keep-secret")
+
+    def test_enter_in_id_field_shows_view4(self):
+        widget(self.page, QPushButton, "googleButton").click()
+        id_edit = widget(self.page, QLineEdit, "clientIdEdit")
+        widget(self.page, QLineEdit, "clientSecretEdit").setText("xyz")
+        id_edit.setText("abc")
+        QTest.keyClick(id_edit, Qt.Key.Key_Return)
+        self.assertEqual(self.views().currentIndex(), 4)
+
+    def test_enter_in_secret_field_shows_view4(self):
+        widget(self.page, QPushButton, "googleButton").click()
+        widget(self.page, QLineEdit, "clientIdEdit").setText("abc")
+        secret_edit = widget(self.page, QLineEdit, "clientSecretEdit")
+        secret_edit.setText("xyz")
+        QTest.keyClick(secret_edit, Qt.Key.Key_Enter)
+        self.assertEqual(self.views().currentIndex(), 4)
+
+    def test_enter_in_field_does_nothing_while_next_disabled(self):
+        widget(self.page, QPushButton, "googleButton").click()
+        id_edit = widget(self.page, QLineEdit, "clientIdEdit")
+        secret_edit = widget(self.page, QLineEdit, "clientSecretEdit")
+        QTest.keyClick(id_edit, Qt.Key.Key_Return)
+        self.assertEqual(self.views().currentIndex(), 3)
+        id_edit.setText("abc")
+        secret_edit.setText("   ")
+        QTest.keyClick(secret_edit, Qt.Key.Key_Enter)
+        self.assertEqual(self.views().currentIndex(), 3)
+
+    # View 4: step 2 of Google
+
+    def test_view4_texts(self):
+        self.step2()
+        self.assertEqual(self.views().currentIndex(), 4)
+        self.assertEqual(
+            widget(self.page, QLabel, "apiLabel").text(), connect.API)
+        self.assertEqual(
+            widget(self.page, QPushButton, "apiPageButton").text(),
+            "Open Google's page")
+        self.assertEqual(
+            widget(self.page, QPushButton, "signInButton").text(),
+            "Sign in")
+        self.assertEqual(
+            widget(self.page, QPushButton, "apiBackButton").text(),
+            "Back")
+
+    def test_api_page_button_sends_api_page(self):
+        got = self.collect("page_wanted")
+        self.step2()
+        widget(self.page, QPushButton, "apiPageButton").click()
+        self.assertEqual(got, [(API_PAGE,)])
+
+    def test_api_address_edit_is_read_only_and_shows_api_page(self):
+        self.step2()
+        edit = widget(self.page, QLineEdit, "apiAddressEdit")
+        self.assertEqual(edit.text(), API_PAGE)
+        self.assertTrue(edit.isReadOnly())
+        self.assertEqual(edit.cursorPosition(), 0)
+
+    def test_api_back_shows_view3_and_keeps_fields(self):
+        self.step2("keep-id", "keep-secret")
+        widget(self.page, QPushButton, "apiBackButton").click()
+        self.assertEqual(self.views().currentIndex(), 3)
+        self.assertEqual(
+            widget(self.page, QLineEdit, "clientIdEdit").text(),
+            "keep-id")
+        self.assertEqual(
+            widget(self.page, QLineEdit, "clientSecretEdit").text(),
+            "keep-secret")
+
+    def test_fields_keep_texts_round_trip(self):
+        self.step2("round-id", "round-secret")
+        widget(self.page, QPushButton, "apiBackButton").click()
+        widget(self.page, QPushButton, "idBackButton").click()
+        widget(self.page, QPushButton, "googleButton").click()
+        self.assertEqual(self.views().currentIndex(), 3)
+        self.assertEqual(
+            widget(self.page, QLineEdit, "clientIdEdit").text(),
+            "round-id")
+        self.assertEqual(
+            widget(self.page, QLineEdit, "clientSecretEdit").text(),
+            "round-secret")
+        self.assertTrue(
+            widget(self.page, QPushButton, "nextButton").isEnabled())
+
+    def test_sign_in_sends_stripped_texts(self):
+        got = self.collect("google_wanted")
+        self.step2("  id-123\t", "\n secret-xyz  ")
+        widget(self.page, QPushButton, "signInButton").click()
+        self.assertEqual(got, [("id-123", "secret-xyz")])
+
     # show_waiting / show_choice / show_error
 
     def test_show_waiting(self):
@@ -145,6 +379,12 @@ class ConnectPageTests(unittest.TestCase):
         self.page.show_url("https://example.test/a")
         self.assertEqual(got, [("https://example.test/a",)])
 
+    def test_show_waiting_clears_banner_after_problem(self):
+        self.page.show_problem("Please wait")
+        self.assertEqual(self.banner().text(), "Please wait")
+        self.page.show_waiting()
+        self.assertEqual(self.banner().text(), "")
+
     def test_show_choice_keeps_banner_text(self):
         self.page.show_error("Still here")
         self.page.show_choice()
@@ -163,6 +403,149 @@ class ConnectPageTests(unittest.TestCase):
         widget(self.page, QPushButton, "cancelButton").click()
         widget(self.page, QPushButton, "cancelDriveButton").click()
         self.assertEqual(got, [(), ()])
+
+    def test_show_choice_after_onedrive_goes_to_view0(self):
+        widget(self.page, QPushButton, "onedriveButton").click()
+        self.page.show_problem("Still here")
+        self.page.show_choice()
+        self.assertEqual(self.views().currentIndex(), 0)
+        self.assertEqual(self.banner().text(), "Still here")
+
+    def test_show_choice_after_google_goes_to_view4(self):
+        self.step2("keep-id", "keep-secret")
+        widget(self.page, QPushButton, "signInButton").click()
+        self.page.show_problem("Still here")
+        self.page.show_choice()
+        self.assertEqual(self.views().currentIndex(), 4)
+        self.assertEqual(self.banner().text(), "Still here")
+        self.assertEqual(
+            widget(self.page, QLineEdit, "clientIdEdit").text(),
+            "keep-id")
+        self.assertEqual(
+            widget(self.page, QLineEdit, "clientSecretEdit").text(),
+            "keep-secret")
+
+    def test_show_choice_after_google_via_show_waiting(self):
+        self.step2()
+        widget(self.page, QPushButton, "signInButton").click()
+        self.page.show_waiting()
+        self.page.show_choice()
+        self.assertEqual(self.views().currentIndex(), 4)
+
+    def test_show_error_after_onedrive_goes_to_view0(self):
+        widget(self.page, QPushButton, "onedriveButton").click()
+        self.page.show_waiting()
+        self.page.show_error("OneDrive failed")
+        self.assertEqual(self.views().currentIndex(), 0)
+        self.assertEqual(self.banner().text(), "OneDrive failed")
+
+    def test_show_error_after_google_goes_to_view4(self):
+        self.step2("keep-id", "keep-secret")
+        widget(self.page, QPushButton, "signInButton").click()
+        self.page.show_error("Google failed")
+        self.assertEqual(self.views().currentIndex(), 4)
+        self.assertEqual(self.banner().text(), "Google failed")
+        self.assertFalse(self.banner().isHidden())
+        self.assertEqual(
+            widget(self.page, QLineEdit, "clientIdEdit").text(),
+            "keep-id")
+        self.assertEqual(
+            widget(self.page, QLineEdit, "clientSecretEdit").text(),
+            "keep-secret")
+
+    def test_show_choice_switches_between_google_and_onedrive(self):
+        self.step2()
+        widget(self.page, QPushButton, "signInButton").click()
+        self.page.show_choice()
+        self.assertEqual(self.views().currentIndex(), 4)
+        widget(self.page, QPushButton, "apiBackButton").click()
+        widget(self.page, QPushButton, "idBackButton").click()
+        widget(self.page, QPushButton, "onedriveButton").click()
+        self.page.show_choice()
+        self.assertEqual(self.views().currentIndex(), 0)
+        widget(self.page, QPushButton, "googleButton").click()
+        widget(self.page, QPushButton, "nextButton").click()
+        widget(self.page, QPushButton, "signInButton").click()
+        self.page.show_choice()
+        self.assertEqual(self.views().currentIndex(), 4)
+
+    def test_show_error_switches_between_google_and_onedrive(self):
+        self.step2()
+        widget(self.page, QPushButton, "signInButton").click()
+        self.page.show_error("First")
+        self.assertEqual(self.views().currentIndex(), 4)
+        widget(self.page, QPushButton, "apiBackButton").click()
+        widget(self.page, QPushButton, "idBackButton").click()
+        widget(self.page, QPushButton, "onedriveButton").click()
+        self.page.show_error("Second")
+        self.assertEqual(self.views().currentIndex(), 0)
+        self.assertEqual(self.banner().text(), "Second")
+        widget(self.page, QPushButton, "googleButton").click()
+        widget(self.page, QPushButton, "nextButton").click()
+        widget(self.page, QPushButton, "signInButton").click()
+        self.page.show_error("Third")
+        self.assertEqual(self.views().currentIndex(), 4)
+        self.assertEqual(self.banner().text(), "Third")
+
+    def test_show_problem_does_not_change_view(self):
+        self.page.show_problem("In view 0")
+        self.assertEqual(self.views().currentIndex(), 0)
+        self.assertEqual(self.banner().text(), "In view 0")
+        widget(self.page, QPushButton, "googleButton").click()
+        self.page.show_problem("In view 3")
+        self.assertEqual(self.views().currentIndex(), 3)
+        self.assertEqual(self.banner().text(), "In view 3")
+        self.assertFalse(self.banner().isHidden())
+        widget(self.page, QLineEdit, "clientIdEdit").setText("abc")
+        widget(self.page, QLineEdit, "clientSecretEdit").setText("xyz")
+        widget(self.page, QPushButton, "nextButton").click()
+        self.page.show_problem("In view 4")
+        self.assertEqual(self.views().currentIndex(), 4)
+        self.assertEqual(self.banner().text(), "In view 4")
+        self.assertFalse(self.banner().isHidden())
+        self.page.show_waiting()
+        self.page.show_problem("In view 1")
+        self.assertEqual(self.views().currentIndex(), 1)
+        self.assertEqual(self.banner().text(), "In view 1")
+
+    # Banner cleared by buttons
+
+    def test_google_button_clears_banner(self):
+        self.page.show_problem("Clear me")
+        widget(self.page, QPushButton, "googleButton").click()
+        self.assertEqual(self.banner().text(), "")
+
+    def test_id_page_button_clears_banner(self):
+        widget(self.page, QPushButton, "googleButton").click()
+        self.page.show_problem("Clear me")
+        widget(self.page, QPushButton, "idPageButton").click()
+        self.assertEqual(self.banner().text(), "")
+
+    def test_next_button_clears_banner(self):
+        widget(self.page, QPushButton, "googleButton").click()
+        widget(self.page, QLineEdit, "clientIdEdit").setText("abc")
+        widget(self.page, QLineEdit, "clientSecretEdit").setText("xyz")
+        self.page.show_problem("Clear me")
+        widget(self.page, QPushButton, "nextButton").click()
+        self.assertEqual(self.banner().text(), "")
+
+    def test_id_back_button_clears_banner(self):
+        widget(self.page, QPushButton, "googleButton").click()
+        self.page.show_problem("Clear me")
+        widget(self.page, QPushButton, "idBackButton").click()
+        self.assertEqual(self.banner().text(), "")
+
+    def test_api_page_button_clears_banner(self):
+        self.step2()
+        self.page.show_problem("Clear me")
+        widget(self.page, QPushButton, "apiPageButton").click()
+        self.assertEqual(self.banner().text(), "")
+
+    def test_api_back_button_clears_banner(self):
+        self.step2()
+        self.page.show_problem("Clear me")
+        widget(self.page, QPushButton, "apiBackButton").click()
+        self.assertEqual(self.banner().text(), "")
 
     # show_url
 
@@ -346,6 +729,74 @@ class ConnectPageTests(unittest.TestCase):
         self.assertEqual(text(), "The browser could not be opened.")
         self.page.set_browser_opened(True)
         self.assertIn("Your browser opens now", text())
+
+    def test_set_browser_opened_true_during_onedrive_sign_in(self):
+        widget(self.page, QPushButton, "onedriveButton").click()
+        self.page.show_waiting()
+        self.page.show_url("https://example.test/signin")
+        self.page.set_browser_opened(True)
+        self.assertEqual(
+            widget(self.page, QLabel, "waitLabel").text(),
+            "Your browser opens now. Sign in there and agree. "
+            "Then come back to this window.")
+        self.page.set_browser_opened(False)
+        self.assertEqual(
+            widget(self.page, QLabel, "waitLabel").text(),
+            "The browser could not be opened.")
+        self.page.set_browser_opened(True)
+        self.assertEqual(
+            widget(self.page, QLabel, "waitLabel").text(),
+            "Your browser opens now. Sign in there and agree. "
+            "Then come back to this window.")
+
+    def test_set_browser_opened_true_during_google_sign_in(self):
+        self.step2()
+        widget(self.page, QPushButton, "signInButton").click()
+        self.page.show_waiting()
+        self.page.show_url("https://example.test/signin")
+        self.page.set_browser_opened(True)
+        self.assertEqual(
+            widget(self.page, QLabel, "waitLabel").text(),
+            GOOGLE_WAIT_TEXT)
+        self.page.set_browser_opened(False)
+        self.assertEqual(
+            widget(self.page, QLabel, "waitLabel").text(),
+            "The browser could not be opened.")
+        self.page.set_browser_opened(True)
+        self.assertEqual(
+            widget(self.page, QLabel, "waitLabel").text(),
+            GOOGLE_WAIT_TEXT)
+
+    def test_set_browser_opened_follows_last_sign_in(self):
+        self.step2()
+        widget(self.page, QPushButton, "signInButton").click()
+        self.page.show_waiting()
+        self.page.show_url("https://example.test/signin")
+        self.page.set_browser_opened(True)
+        self.assertEqual(
+            widget(self.page, QLabel, "waitLabel").text(),
+            GOOGLE_WAIT_TEXT)
+        self.page.show_choice()
+        widget(self.page, QPushButton, "apiBackButton").click()
+        widget(self.page, QPushButton, "idBackButton").click()
+        widget(self.page, QPushButton, "onedriveButton").click()
+        self.page.show_waiting()
+        self.page.show_url("https://example.test/signin")
+        self.page.set_browser_opened(True)
+        self.assertEqual(
+            widget(self.page, QLabel, "waitLabel").text(),
+            "Your browser opens now. Sign in there and agree. "
+            "Then come back to this window.")
+        self.page.show_choice()
+        widget(self.page, QPushButton, "googleButton").click()
+        widget(self.page, QPushButton, "nextButton").click()
+        widget(self.page, QPushButton, "signInButton").click()
+        self.page.show_waiting()
+        self.page.show_url("https://example.test/signin")
+        self.page.set_browser_opened(True)
+        self.assertEqual(
+            widget(self.page, QLabel, "waitLabel").text(),
+            GOOGLE_WAIT_TEXT)
 
     # Cancelling / too late
 

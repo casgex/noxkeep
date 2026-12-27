@@ -245,7 +245,7 @@ Threads: the thread of a task is not a daemon. Closing during a task asks first,
 
 Accounts are suggested with `rclone listremotes`, which only gives their names. A place without a colon must be a full path, because rclone would silently use a folder below the current one.
 
-Connecting an account (`cloudvault/accounts.py`, OneDrive so far): rclone does the sign-in, and the password is only typed in the browser.
+Connecting an account (`cloudvault/accounts.py`, OneDrive and Google Drive): rclone does the sign-in, and the password is only typed in the browser.
 - `rclone rcd` takes the orders through a socket in a new folder with mode 0700, in `XDG_RUNTIME_DIR` (memory) or else the usual temporary folder. No token or code is in a command line, a message or a log; the output of rclone is thrown away. Variables such as `RCLONE_RC_ADDR` or `RCLONE_LOG_FILE` are not passed on, because they could let others give orders or write the token to a log.
 - This rclone has a settings file of its own in that folder. After the sign-in a second rclone adds the finished account to the real settings in one step. So a cancel, an error or a crash before that leaves the real settings as they were. The name is looked up right before, and a name that exists in any spelling is never used, because rclone would replace that account.
 - Each question of rclone is answered by its name. An unknown question ends the attempt.
@@ -253,11 +253,16 @@ Connecting an account (`cloudvault/accounts.py`, OneDrive so far): rclone does t
 - Any web page can send an answer to rclone, which ends the sign-in. So neither the page at the end nor the window repeats the text of such an answer.
 - Microsoft is asked for the files of the user, but not for files that others share with them or for SharePoint sites. rclone knows no way to ask only for its own files, as with `drive.file` at Google.
 
+- For Google Drive the user makes a client ID of their own. The terms of Google forbid IDs in open source programs, and with `drive.file` every vault would be lost to rclone if a shared ID were blocked. The window only opens the two pages of Google; their addresses are fixed in the program.
+- The client ID and secret may only have letters, digits and `._-`, so that they cannot add lines to the settings of rclone. The secret is hidden on the screen and reaches rclone through the socket.
+- At Google a sign-in also works while the Drive API is switched off for the ID. So the new account is listed once before it is saved; otherwise the error would only come when the vault is made.
+- The window does not lock while the guide or the sign-in is open, because the steps at Google can take longer than that. It clears the passphrase and the recovery code in the form instead.
+
 Start menu: `--add-to-menu` writes one file, `applications/cloudvault.desktop` in the data folder of the user. The icon stays in the project folder. `python -m` searches the current folder first, so the entry starts in the project folder, and with `-s`, which leaves out packages in `~/.local`. Paths with characters that have a meaning in such a file are refused, not escaped, because desktops read them differently. The line `X-CloudVault-Entry=true` marks the file; a file without it is neither replaced nor removed. The entry has no secrets, but it does show where the project is, and the vault folder if `--vault` was given. If a package is missing or broken, the start fails with a message on the desktop too (`notify-send`, else `kdialog` or `zenity`), because nobody sees the error output after a click.
 
 ### Limits
 
-- If the program is killed during the sign-in to a cloud account, its rclone keeps running and the temporary folder stays until the user logs out or restarts. The folder can hold an access token that only this user can read.
+- If the program is killed during the sign-in to a cloud account, its rclone keeps running and the temporary folder stays until the user logs out or restarts. The folder can hold the access and refresh token and, for Google, the client secret. Only this user can read it.
 - The address for the sign-in is given to the browser on its command line, as programs usually do. Another user of the computer who reads it there in time can finish the sign-in with an account of their own. The vault would then go to that account: encrypted, but others could delete it.
 - If the program is killed or the desktop session crashes during a restore from the window, a readable temporary file can stay in the destination, as with the commands. A later restore into the same folder removes it once it is more than a day old.
 

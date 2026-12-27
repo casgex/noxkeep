@@ -192,7 +192,7 @@ class SetupPage(QWidget):
     ) -> None:
         """Create the setup screen for ``folder``."""
         super().__init__(parent)
-        self._recover = recover
+        self.recover = recover
         self._busy = False
         # The folder from the dialog, which may end with a space.
         self._picked = ""
@@ -332,7 +332,7 @@ class SetupPage(QWidget):
             and self.passphrase_edit.text()
             == self.repeat_edit.text()
         )
-        if self._recover and self.code_edit is not None:
+        if self.recover and self.code_edit is not None:
             complete = complete and bool(
                 self.code_edit.text().strip()
             )
@@ -355,6 +355,13 @@ class SetupPage(QWidget):
         self.target_box.blockSignals(False)
         self._refresh()
 
+    def forget_secrets(self) -> None:
+        """Clear what was typed, but keep the place."""
+        self.passphrase_edit.clear()
+        self.repeat_edit.clear()
+        if self.code_edit is not None:
+            self.code_edit.clear()
+
     def use_account(self, name: str) -> None:
         """Fill in a place in the account that was just connected."""
         target = f"{name}:cloudvault"
@@ -362,7 +369,7 @@ class SetupPage(QWidget):
         self.target_box.setCurrentText(target)
         self.show_error("")
         text = f"Your account is connected. rclone calls it {name}."
-        if self._recover:
+        if self.recover:
             text += (
                 " If your vault is in another folder than cloudvault, "
                 "change the place above."

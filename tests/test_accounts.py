@@ -1,4 +1,4 @@
-"""Tests for connecting an account: the real rclone, a pretend Microsoft."""
+"""Tests for connecting an account: the real rclone, a pretend cloud."""
 
 import errno
 import os
@@ -11,21 +11,28 @@ import threading
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import cloudvault.accounts as accounts
-from cloudvault.accounts import SignIn
+from cloudvault.accounts import GOOGLE, SignIn
 from cloudvault.control import Control
 from cloudvault.errors import CancelledError, RemoteError
 
+from tests.fake_google import CLIENT_ID, CLIENT_SECRET, FakeGoogle
 from tests.fake_microsoft import REFRESH, TOKEN, FakeMicrosoft, play_browser
 
 OLD = "[onedrive]\ntype = local\n\n[OneDrive2]\ntype = local\n"
 
 
 @unittest.skipUnless(shutil.which("rclone"), "rclone is not installed")
-class SignInTests(unittest.TestCase):
-    """The whole way, in a home folder of its own."""
+class SignInCase(unittest.TestCase):
+    """A home folder of its own, and a pretend cloud."""
+
+    fake = FakeMicrosoft
+
+    def attempt(self):
+        """Return a new attempt."""
+        return SignIn()
 
     def setUp(self):
         temp = tempfile.TemporaryDirectory(dir=tempfile.gettempdir())
@@ -34,7 +41,7 @@ class SignInTests(unittest.TestCase):
         self.settings = self.root / ".config/rclone/rclone.conf"
         self.runtime = self.root / "run"
         self.runtime.mkdir(mode=0o700)
-        self.microsoft = FakeMicrosoft()
+        self.microsoft = self.fake()
         self.addCleanup(self.microsoft.close)
         env = {
             **{
@@ -50,7 +57,7 @@ class SignInTests(unittest.TestCase):
         patcher = patch.dict(os.environ, env, clear=True)
         patcher.start()
         self.addCleanup(patcher.stop)
-        self.sign_in = SignIn()
+        self.sign_in = self.attempt()
         self.control = Control()
         self.result = None
         self.error = None
@@ -108,6 +115,10 @@ class SignInTests(unittest.TestCase):
             line.split(" = ", 1) for line in out.splitlines() if " = " in line
         )
         return lines.get(key)
+
+
+class SignInTests(SignInCase):
+    """The whole way to a OneDrive account."""
 
     def test_connect(self):
         url = self.start()
@@ -204,9 +215,9 @@ class SignInTests(unittest.TestCase):
         self.write_settings(OLD)
         real = accounts._free_name
 
-        def late(names):
+        def late(*args):
             self.control.cancel()
-            return real(names)
+            return real(*args)
 
         with patch.object(accounts, "_free_name", late):
             play_browser(self.start())
@@ -258,6 +269,15 @@ class SignInTests(unittest.TestCase):
                 self.assertNotIn("+00", page)
                 self.assertTrue(str(self.error).endswith(end), self.error)
 
+    def test_onedrive_errors_do_not_name_google(self):
+        self.microsoft.token_error = "invalid_client"
+        play_browser(self.start())
+        self.finish()
+        self.assertIsInstance(self.error, RemoteError)
+        self.assertIn("could not be connected", str(self.error))
+        self.assertNotIn("Google", str(self.error))
+        self.assertFalse(self.settings.exists())
+
     def test_page_of_an_earlier_attempt(self):
         """Its answer has another state; neither is shown."""
         url = self.start()
@@ -283,7 +303,7 @@ class SignInTests(unittest.TestCase):
 
     def test_no_token(self):
         self.write_settings(OLD)
-        self.microsoft.refuse_token = True
+        self.microsoft.token_error = "invalid_grant"
         play_browser(self.start())
         self.finish()
         self.assertIsInstance(self.error, RemoteError)
@@ -543,7 +563,133 @@ class TextTests(unittest.TestCase):
             (["ONEDRIVE", "onedrive2", "onedrive4"], "onedrive3"),
         ):
             with self.subTest(taken):
-                self.assertEqual(accounts._free_name(taken), name)
+                self.assertEqual(accounts._free_name("onedrive", taken), name)
+
+
+class GoogleTests(SignInCase):
+    """The whole way to a Google Drive account with an own ID."""
+
+    fake = FakeGoogle
+
+    def attempt(self, client_id=CLIENT_ID, client_secret=CLIENT_SECRET):
+        """Return a new attempt."""
+        return SignIn(GOOGLE, client_id, client_secret)
+
+    def test_connect(self):
+        self.write_settings("[gdrive]\ntype = local\n")
+        address, page = play_browser(self.start())
+        self.finish()
+        self.assertIsNone(self.error)
+        self.assertEqual(self.result, "gdrive2")
+        self.assertTrue(address.startswith("https://accounts.google.com/"))
+        self.assertIn(f"client_id={CLIENT_ID}&", address)
+        self.assertIn(
+            "scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fdrive.file&",
+            address,
+        )
+        self.assertNotIn(CLIENT_SECRET, address + page)
+        self.assertEqual(self.value("gdrive2", "type"), "drive")
+        self.assertEqual(self.value("gdrive2", "client_id"), CLIENT_ID)
+        self.assertEqual(self.value("gdrive2", "client_secret"), CLIENT_SECRET)
+        self.assertEqual(self.value("gdrive2", "scope"), "drive.file")
+        token = self.value("gdrive2", "token")
+        self.assertIn(TOKEN, token)
+        self.assertIn(REFRESH, token)
+        text = self.settings.read_text()
+        self.assertTrue(text.startswith("[gdrive]\ntype = local\n"))
+        self.assertNotIn("config_", text)
+        self.assertNotIn("[new]", text)
+        self.assertEqual(self.settings.stat().st_mode & 0o777, 0o600)
+
+    def test_new_account_is_usable(self):
+        """Not only its settings: rclone can list it."""
+        play_browser(self.start())
+        self.finish()
+        self.assertEqual(self.result, "gdrive")
+        subprocess.run(
+            ["rclone", "lsjson", "gdrive:"], check=True, capture_output=True
+        )
+
+    def test_wrong_secret(self):
+        self.sign_in = self.attempt(client_secret="another-secret")
+        play_browser(self.start())
+        self.finish()
+        self.assertIsInstance(self.error, RemoteError)
+        self.assertIn("did not accept the client ID", str(self.error))
+        self.assertNotIn("another-secret", str(self.error))
+        self.assertFalse(self.settings.exists())
+
+    def test_drive_api_refuses(self):
+        for reason, text in (
+            ("accessNotConfigured", "is not switched on"),
+            ("insufficientPermissions", "no access to Drive"),
+        ):
+            with self.subTest(reason):
+                self.microsoft.refusal = reason
+                self.sign_in, self.control = self.attempt(), Control()
+                self.thread = threading.Thread(target=self._run)
+                play_browser(self.start())
+                self.finish()
+                self.assertIsInstance(self.error, RemoteError)
+                self.assertIn(text, str(self.error))
+                self.assertNotIn("12345", str(self.error))
+                self.assertFalse(self.settings.exists())
+
+    def test_error_beside_a_question(self):
+        """rclone can also report an error together with its question."""
+        rclone = Mock()
+        rclone.call.return_value = {
+            "State": "x", "Error": "Reason: accessNotConfigured"
+        }
+        with self.assertRaisesRegex(RemoteError, "is not switched on"):
+            self.sign_in._sign_in(rclone)
+
+    def test_refused_in_the_browser(self):
+        play_browser(self.start(), refuse=True)
+        self.finish()
+        self.assertIn("refused in the browser", str(self.error))
+        self.assertFalse(self.settings.exists())
+
+    def test_cancel(self):
+        self.start()
+        self.assertTrue(self.control.cancel())
+        self.finish()
+        self.assertIsInstance(self.error, CancelledError)
+        self.assertFalse(self.settings.exists())
+
+    def test_secret_is_in_no_command_line(self):
+        self.start()
+        found = subprocess.run(
+            ["pgrep", "-a", "-P", str(os.getpid())],
+            capture_output=True, text=True, check=True,
+        ).stdout
+        ours = [line for line in found.splitlines() if "rclone rcd" in line]
+        self.assertEqual(len(ours), 1)
+        self.assertNotIn(CLIENT_SECRET, ours[0])
+        self.assertNotIn(CLIENT_ID, ours[0])
+
+    def test_wrong_values_reach_nobody(self):
+        """They could add lines to the settings of rclone."""
+        for client_id, client_secret, text in (
+            ("", CLIENT_SECRET, "not a client ID"),
+            ("123", CLIENT_SECRET, "not a client ID"),
+            (CLIENT_ID + "\n[x]", CLIENT_SECRET, "not a client ID"),
+            (CLIENT_ID + "\n", CLIENT_SECRET, "not a client ID"),
+            ("a b" + CLIENT_ID, CLIENT_SECRET, "not a client ID"),
+            (CLIENT_SECRET, CLIENT_ID, "not a client ID"),
+            (CLIENT_ID, CLIENT_ID, "not a client secret"),
+            (CLIENT_ID, "", "not a client secret"),
+            (CLIENT_ID, "a\ntype = local", "not a client secret"),
+            (CLIENT_ID, "two words", "not a client secret"),
+        ):
+            with (
+                self.subTest((client_id, client_secret)),
+                patch.object(accounts.subprocess, "Popen") as popen,
+            ):
+                with self.assertRaises(RemoteError) as caught:
+                    self.attempt(client_id, client_secret).run(Control())
+                self.assertIn(text, str(caught.exception))
+                popen.assert_not_called()
 
 
 if __name__ == "__main__":

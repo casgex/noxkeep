@@ -25,7 +25,7 @@ TOKEN = "made-up-access-token"
 REFRESH = "made-up-refresh-token"
 
 
-def _certificate(folder: Path) -> Path:
+def _certificate(folder: Path, hosts: tuple[str, ...]) -> Path:
     """Write a new certificate with its key, valid for one day."""
     key = ec.generate_private_key(ec.SECP256R1())
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "test")])
@@ -40,7 +40,7 @@ def _certificate(folder: Path) -> Path:
         .not_valid_before(now - day)
         .not_valid_after(now + day)
         .add_extension(
-            x509.SubjectAlternativeName([x509.DNSName(h) for h in HOSTS]),
+            x509.SubjectAlternativeName([x509.DNSName(h) for h in hosts]),
             critical=False,
         )
         .add_extension(x509.BasicConstraints(True, None), critical=True)
@@ -61,14 +61,16 @@ def _certificate(folder: Path) -> Path:
 class FakeMicrosoft:
     """The two servers of Microsoft that rclone talks to."""
 
+    hosts = HOSTS
+
     def __init__(self) -> None:
         """Start listening."""
         self.drives = [("drive-1", "OneDrive")]
-        self.refuse_token = False
+        self.token_error = ""
         self.unusable: list[str] = []
         self.requests: list[str] = []
         self._temp = tempfile.TemporaryDirectory()
-        self._cert = _certificate(Path(self._temp.name))
+        self._cert = _certificate(Path(self._temp.name), self.hosts)
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(self._cert)
         fake = self
@@ -80,7 +82,7 @@ class FakeMicrosoft:
 
             def do_CONNECT(self) -> None:
                 """Play the server that rclone wants to reach."""
-                if self.path.removesuffix(":443") not in HOSTS:
+                if self.path.removesuffix(":443") not in fake.hosts:
                     fake.requests.append(f"UNEXPECTED {self.path}")
                     self.send_error(403)
                     return
@@ -147,8 +149,8 @@ class FakeMicrosoft:
         path = urllib.parse.urlsplit(path).path
         self.requests.append(path)
         if path.endswith("/token"):
-            if self.refuse_token:
-                return 400, {"error": "invalid_grant"}
+            if self.token_error:
+                return 400, {"error": self.token_error}
             form = urllib.parse.parse_qs(body.decode())
             assert form["code"] == ["made-up-code"], form
             return 200, {
@@ -181,7 +183,7 @@ class FakeMicrosoft:
 
 
 class _Stop(urllib.request.HTTPRedirectHandler):
-    """Do not follow the way to the real Microsoft."""
+    """Do not follow the way to the real sign-in page."""
 
     def redirect_request(self, *_args):
         """Refuse."""
@@ -191,7 +193,7 @@ class _Stop(urllib.request.HTTPRedirectHandler):
 def play_browser(
     url: str, *, refuse: bool = False, state: str = "", error: str = ""
 ) -> tuple[str, str]:
-    """Do what the browser does; return Microsoft's address and the page.
+    """Do what the browser does; return the sign-in address and the page.
 
     ``state`` replaces the right one, as another page would do, and
     ``error`` is what such a page can send.
