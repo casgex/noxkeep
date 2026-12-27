@@ -22,6 +22,7 @@ from cloudvault._files import (
     TEMP_PREFIX,
     _fsync_directory,
     finish_temp_file,
+    hold_interrupts,
     open_regular,
     write_all,
 )
@@ -65,13 +66,8 @@ def create_key_file(
         key = generate_master_key()
     else:
         key = _validate_master_key(master_key)
-    vault_id = HKDF(
-        algorithm=hashes.SHA256(),
-        length=16,
-        salt=None,
-        info=b"cloudvault v1 vault id",
-    ).derive(key).hex()
-    data = _build_key_file_bytes(key, passphrase_bytes, vault_id, params)
+    vault_id_hex = vault_id(key)
+    data = _build_key_file_bytes(key, passphrase_bytes, vault_id_hex, params)
     _write_exclusive(path, data)
     return key
 
@@ -95,10 +91,13 @@ def change_passphrase(
     _validate_params_for_creation(params)
     key, vault_id = _load_key_file(path, old)
     data = _build_key_file_bytes(key, new_bytes, vault_id, params)
-    tmp_fd, tmp_name = tempfile.mkstemp(
-        prefix=TEMP_PREFIX, dir=str(path.parent)
-    )
+    tmp_fd: int | None = None
+    tmp_name: str | None = None
     try:
+        with hold_interrupts():
+            tmp_fd, tmp_name = tempfile.mkstemp(
+                prefix=TEMP_PREFIX, dir=os.path.realpath(path.parent)
+            )
         write_all(tmp_fd, data)
         fd_to_finish = tmp_fd
         tmp_fd = None
@@ -167,6 +166,17 @@ def _validate_master_key(master_key: Any) -> bytes:
     if not isinstance(master_key, bytes) or len(master_key) != 32:
         raise ValueError("master key must be 32 bytes")
     return master_key
+
+
+def vault_id(master_key: bytes) -> str:
+    """Return the HKDF vault id for ``master_key`` as hex."""
+    key = _validate_master_key(master_key)
+    return HKDF(
+        algorithm=hashes.SHA256(),
+        length=16,
+        salt=None,
+        info=b"cloudvault v1 vault id",
+    ).derive(key).hex()
 
 
 def _passphrase_for_creation(passphrase: str) -> bytes:
@@ -277,19 +287,32 @@ def _build_key_file_bytes(
 
 def _write_exclusive(path: Path, data: bytes) -> None:
     """Write ``data`` with ``O_EXCL`` and mode 0600, cleaning up on failure."""
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    fd: int | None = None
+    created = False
     try:
+        with hold_interrupts():
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            created = True
         try:
             write_all(fd, data)
             os.fsync(fd)
         finally:
-            os.close(fd)
+            try:
+                os.close(fd)
+            finally:
+                fd = None
         _fsync_directory(path.parent, ignore_unsupported=True)
     except BaseException:
-        try:
-            os.unlink(path)
-        except OSError:
-            pass
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if created:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
         raise
 
 

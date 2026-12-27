@@ -30,3 +30,16 @@ class SourceChangedError(VaultError):
 
 class UnsafePathError(VaultError):
     """A stored path is not a safe relative path."""
+
+
+class RemoteError(VaultError):
+    """rclone is missing, failed, or did not do what it reported."""
+
+
+class RemoteNotFoundError(RemoteError):
+    """The requested file does not exist in the cloud."""
+
+
+class VaultStateError(VaultError):
+    """The vault folder is missing, incomplete, damaged, already exists
+    or is in use, or the vault was changed by another computer."""

@@ -1,0 +1,1432 @@
+"""Vault operations for CloudVault: create, recover, open, upload."""
+
+import contextlib
+import errno
+import fcntl
+import json
+import os
+import re
+import shutil
+import stat
+import tempfile
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Iterator
+
+from cloudvault._files import (
+    TEMP_PREFIX,
+    finish_temp_file,
+    hold_interrupts,
+    open_regular,
+    write_all,
+)
+from cloudvault.container import (
+    _validate_path,
+    decrypt_file,
+    encrypt_file,
+    max_encrypted_size,
+)
+from cloudvault.errors import (
+    FormatError,
+    RemoteError,
+    RemoteNotFoundError,
+    SourceChangedError,
+    TamperedError,
+    UnsafePathError,
+    VaultError,
+    VaultStateError,
+)
+from cloudvault.index import Index, IndexEntry, file_id, read_index, write_index
+from cloudvault.keys import (
+    KdfParams,
+    _passphrase_for_creation,
+    create_key_file,
+    from_recovery_code,
+    load_key_file,
+    to_recovery_code,
+    vault_id,
+)
+from cloudvault.remote import Remote
+
+_MAX_JSON_SIZE = 64 * 1024
+_GENERATION_MAX = 999_999_999_999
+_HEX_DIGITS = frozenset("0123456789abcdef")
+_TEMP_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_")
+_INDEX_RE = re.compile(r"([0-9]{12})\.cvlt")
+_DAY_NS = 86_400 * 1_000_000_000
+
+
+@dataclass
+class Report:
+    """Result of an upload or restore."""
+
+    done: list[str]
+    skipped: list[tuple[str, str]]
+    failed: list[tuple[str, str]]
+
+
+@dataclass(frozen=True)
+class _NewestIndex:
+    """The newest readable index and numbers that could not be read."""
+
+    index: Index
+    index_id: str
+    highest: int
+    unreadable: tuple[tuple[int, str | None], ...]
+
+
+def _resolve(path: Path | str) -> Path:
+    """Resolve ``path`` against the cwd, resolving only its parent."""
+    joined = os.path.join(os.getcwd(), path)
+    stripped = joined.rstrip("/")
+    if not stripped:
+        return Path(os.path.realpath(joined))
+    if "/" in stripped:
+        parent, last = stripped.rsplit("/", 1)
+        if not parent:
+            parent = "/"
+    else:
+        parent, last = "", stripped
+    if last in ("", ".", ".."):
+        return Path(os.path.realpath(joined))
+    if not parent:
+        parent = os.getcwd()
+    return Path(os.path.realpath(parent)) / last
+
+
+class Vault:
+    """An opened vault on this computer."""
+
+    def __init__(
+        self,
+        folder: Path,
+        remote: Remote,
+        master_key: bytes,
+        vault_id_value: str | None = None,
+    ) -> None:
+        """Create a vault handle for ``folder``."""
+        self.folder = _resolve(folder)
+        self.remote = remote
+        self.master_key = bytes(master_key)
+        if vault_id_value is None:
+            self.vault_id = vault_id(master_key)
+        else:
+            self.vault_id = vault_id_value
+        self.warnings: list[str] = []
+
+    def list_files(self) -> list[IndexEntry]:
+        """Return the stored files, sorted by path."""
+        with self._locked():
+            index = self._read_newest_index().index
+            self._warn_missing_objects(index)
+            return sorted(index.files.values(), key=lambda e: e.path)
+
+    def upload(
+        self, source: Path, *, stored_as: str | None = None
+    ) -> Report:
+        """Encrypt ``source`` and send it to the cloud."""
+        with self._locked():
+            return self._upload_locked(Path(source), stored_as)
+
+    def restore(
+        self,
+        destination: Path,
+        *,
+        path: str | None = None,
+        overwrite: bool = False,
+    ) -> Report:
+        """Download files from the cloud to ``destination``."""
+        with self._locked():
+            return self._restore_locked(Path(destination), path, overwrite)
+
+    # -- locked operations -----------------------------------------------
+
+    @contextlib.contextmanager
+    def _locked(self) -> Iterator[None]:
+        """Hold the vault lock and empty ``work/`` for one operation."""
+        lock_path = self.folder / "lock"
+        fd = os.open(
+            lock_path,
+            os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
+            0o600,
+        )
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise VaultStateError(
+                    "the vault is in use by another command"
+                ) from exc
+            self._empty_work(self.folder / "work")
+            self.warnings = []
+            yield
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    def _empty_work(work: Path) -> None:
+        """Create ``work`` with 0700 if missing and empty it."""
+        try:
+            info = os.lstat(work)
+        except FileNotFoundError:
+            os.mkdir(work, 0o700)
+            return
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            raise VaultStateError("work is not a folder")
+        for entry in list(os.scandir(work)):
+            if entry.is_dir(follow_symlinks=False):
+                shutil.rmtree(entry.path)
+            else:
+                os.unlink(entry.path)
+
+    def _upload_locked(
+        self, source: Path, stored_as: str | None
+    ) -> Report:
+        """Upload inside the lock."""
+        source = _resolve(source)
+        newest = self._read_newest_index()
+        index = newest.index
+        old_id = newest.index_id
+        highest = newest.highest
+        state = _read_state(self.folder / "state.json")
+        unfinished = {
+            (pair[0], pair[1]) for pair in state["unfinished"]
+        }
+        for number, unreadable_id in newest.unreadable:
+            if (number, unreadable_id) not in unfinished:
+                origin = "Another computer may have made it"
+                if any(number == pair[0] for pair in unfinished):
+                    origin = (
+                        "It is probably an interrupted upload of this "
+                        "computer, but another one may have made it"
+                    )
+                raise VaultStateError(
+                    f"the index {number:012d}.cvlt in the cloud "
+                    f"cannot be read. {origin}. Delete index/"
+                    f"{number:012d}.cvlt in the cloud target only "
+                    "if it is not needed, then try again"
+                )
+        missing_paths = self._missing_paths(index)
+        if stored_as is not None and not isinstance(stored_as, str):
+            raise ValueError("stored_as must be a string")
+        try:
+            source_info = os.lstat(source)
+        except FileNotFoundError as exc:
+            raise ValueError("source does not exist") from exc
+        except OSError as exc:
+            raise ValueError("source is not readable") from exc
+        if stat.S_ISLNK(source_info.st_mode):
+            raise ValueError("source must not be a symbolic link")
+        if not (
+            stat.S_ISREG(source_info.st_mode)
+            or stat.S_ISDIR(source_info.st_mode)
+        ):
+            raise ValueError("source must be a file or a folder")
+        if stored_as is not None:
+            base = stored_as
+        else:
+            base = _resolve(source).name
+        if any(_is_temp_name(part) for part in base.split("/")):
+            raise ValueError(
+                "stored name contains a temporary file name"
+            )
+        _validate_path(base)
+        if _inside(source, self.folder):
+            raise ValueError("source is inside the vault folder")
+        if self.remote.local_path is not None and _inside(
+            source, self.remote.local_path
+        ):
+            raise ValueError("source is inside the cloud target")
+        candidates, skipped, failed = self._walk(source, source_info, base)
+        parent_paths: set[str] = set()
+        for existing in index.files:
+            prefix = ""
+            for part in existing.split("/")[:-1]:
+                prefix = part if not prefix else prefix + "/" + part
+                parent_paths.add(prefix)
+        kept: list[tuple[Path, str]] = []
+        for src_path, stored in candidates:
+            other: str | None = None
+            prefix = ""
+            for part in stored.split("/")[:-1]:
+                prefix = part if not prefix else prefix + "/" + part
+                if prefix in index.files:
+                    other = prefix
+                    break
+            if other is None and stored in parent_paths:
+                for existing in sorted(index.files):
+                    if existing.startswith(stored + "/"):
+                        other = existing
+                        break
+            if other is None:
+                kept.append((src_path, stored))
+            else:
+                failed.append(
+                    (
+                        stored,
+                        'the vault already has "'
+                        + other
+                        + '" there; use --as to store '
+                        "under another name",
+                    )
+                )
+        candidates = kept
+        work = self.folder / "work"
+        new_files = dict(index.files)
+        done: list[str] = []
+        sent_ids: list[str] = []
+        sending_index = False
+        try:
+            for counter, (src_path, stored) in enumerate(candidates):
+                local = work / f"enc-{counter}.cvlt"
+                while os.path.lexists(local):
+                    counter += 1
+                    local = work / f"enc-{counter}.cvlt"
+                try:
+                    meta = encrypt_file(
+                        src_path, local, self.master_key, stored
+                    )
+                    new_id = file_id(local)
+                except (
+                    SourceChangedError,
+                    UnsafePathError,
+                    ValueError,
+                    OSError,
+                    FormatError,
+                ) as exc:
+                    try:
+                        os.unlink(local)
+                    except OSError:
+                        pass
+                    failed.append((stored, _reason(exc)))
+                    continue
+                sent_ids.append(new_id)
+                try:
+                    self.remote.upload(
+                        local, f"objects/{new_id}.cvlt"
+                    )
+                except BaseException:
+                    try:
+                        os.unlink(local)
+                    except OSError:
+                        pass
+                    raise
+                try:
+                    os.unlink(local)
+                except OSError:
+                    pass
+                new_files[stored] = IndexEntry(
+                    path=stored,
+                    object_id=new_id,
+                    size=meta.size,
+                    mtime_ns=meta.mtime_ns,
+                )
+                done.append(stored)
+            if not done:
+                self._add_missing_warnings(missing_paths, done)
+                return Report(done, skipped, failed)
+            names = self.remote.names("index")
+            now = _parse_index_names(names)
+            if not now or max(now) != highest:
+                raise VaultStateError(
+                    "the index in the cloud changed during the upload"
+                )
+            new_generation = highest + 1
+            if new_generation > _GENERATION_MAX:
+                raise VaultStateError(
+                    f"index {highest:012d}.cvlt is the largest "
+                    "possible index number; delete index/"
+                    f"{highest:012d}.cvlt in the cloud target only "
+                    "if it is not needed, then try again"
+                )
+            new_index = Index(
+                vault_id=self.vault_id,
+                generation=new_generation,
+                files=new_files,
+                history=(
+                    index.history
+                    + ((index.generation, old_id),)
+                )[-1000:],
+            )
+            local_index = work / f"index-{new_generation:012d}.cvlt"
+            new_id = write_index(
+                new_index, local_index, self.master_key, work
+            )
+            state_before = _read_state(self.folder / "state.json")
+            unfinished_with_new: list[list[Any]] = [
+                [pair[0], pair[1]]
+                for pair in state_before["unfinished"][-999:]
+            ]
+            if [new_generation, new_id] not in unfinished_with_new:
+                unfinished_with_new.append([new_generation, new_id])
+            _write_state(
+                self.folder,
+                index.generation,
+                old_id,
+                unfinished_with_new,
+            )
+            sending_index = True
+            try:
+                self.remote.upload(
+                    local_index, f"index/{new_generation:012d}.cvlt"
+                )
+            except BaseException:
+                try:
+                    os.unlink(local_index)
+                except OSError:
+                    pass
+                raise
+            _verify_uploaded(
+                self.remote,
+                f"index/{new_generation:012d}.cvlt",
+                local_index,
+                work,
+                max_encrypted_size(1024**3),
+            )
+            try:
+                os.unlink(local_index)
+            except OSError:
+                pass
+            _write_state(
+                self.folder,
+                new_generation,
+                new_id,
+                [
+                    pair
+                    for pair in unfinished_with_new
+                    if pair[0] > new_generation
+                ],
+            )
+            self._cleanup_after_upload(index, new_index, done)
+            self._add_missing_warnings(missing_paths, done)
+        except BaseException:
+            if not sending_index:
+                failures = 0
+                for oid in sent_ids:
+                    try:
+                        self.remote.delete(f"objects/{oid}.cvlt")
+                    except RemoteError:
+                        failures += 1
+                        if failures >= 3:
+                            break
+                    else:
+                        failures = 0
+            raise
+        return Report(done, skipped, failed)
+
+    def _cleanup_after_upload(
+        self, old_index: Index, new_index: Index, done: list[str]
+    ) -> None:
+        """Delete replaced objects and old indexes, warning on errors."""
+        new_objects = {e.object_id for e in new_index.files.values()}
+        for stored in done:
+            old = old_index.files.get(stored)
+            if old is not None and old.object_id not in new_objects:
+                try:
+                    self.remote.delete(f"objects/{old.object_id}.cvlt")
+                except RemoteError as exc:
+                    self.warnings.append(
+                        f"failed to delete replaced object "
+                        f"{old.object_id}: {_reason(exc)}"
+                    )
+        try:
+            names = self.remote.names("index")
+        except RemoteError as exc:
+            self.warnings.append(
+                f"failed to list indexes for clean-up: {_reason(exc)}"
+            )
+            return
+        for number in sorted(_parse_index_names(names)):
+            if (
+                number < new_index.generation
+                and number != old_index.generation
+            ):
+                try:
+                    self.remote.delete(f"index/{number:012d}.cvlt")
+                except RemoteError as exc:
+                    self.warnings.append(
+                        f"failed to delete old index {number:012d}: "
+                        f"{_reason(exc)}"
+                    )
+
+    def _restore_locked(
+        self,
+        destination: Path,
+        path: str | None,
+        overwrite: bool,
+    ) -> Report:
+        """Restore inside the lock."""
+        destination = _resolve(destination)
+        if _inside(destination, self.folder):
+            raise ValueError("destination is inside the vault folder")
+        if self.remote.local_path is not None and _inside(
+            destination, self.remote.local_path
+        ):
+            raise ValueError("destination is inside the cloud target")
+        index = self._read_newest_index().index
+        if path is None:
+            selected = sorted(index.files.values(), key=lambda e: e.path)
+        else:
+            wanted = path[:-1] if path.endswith("/") else path
+            if wanted in index.files:
+                selected = [index.files[wanted]]
+            else:
+                selected = sorted(
+                    (
+                        e
+                        for e in index.files.values()
+                        if e.path.startswith(wanted + "/")
+                    ),
+                    key=lambda e: e.path,
+                )
+                if not selected:
+                    raise ValueError("no such path in the vault")
+        done: list[str] = []
+        failed: list[tuple[str, str]] = []
+        cleaned: set[Path] = set()
+        work = self.folder / "work"
+        protected = [self.folder]
+        if self.remote.local_path is not None:
+            protected.append(self.remote.local_path)
+        remote_errors = 0
+        for position, entry in enumerate(selected):
+            target = destination / Path(*entry.path.split("/"))
+            try:
+                folders = _ensure_restore_dirs(
+                    destination, entry.path, protected
+                )
+                uncleaned = [f for f in folders if f not in cleaned]
+                if uncleaned:
+                    _clean_stale_temps(uncleaned)
+                    cleaned.update(uncleaned)
+                if not overwrite and os.path.lexists(target):
+                    raise FileExistsError(f"target exists: {target}")
+                with _downloaded(
+                    self.remote,
+                    f"objects/{entry.object_id}.cvlt",
+                    work,
+                    max_encrypted_size(entry.size),
+                ) as local:
+                    if file_id(local) != entry.object_id:
+                        raise TamperedError("downloaded file id mismatch")
+                    decrypt_file(
+                        local,
+                        target,
+                        self.master_key,
+                        overwrite=overwrite,
+                        expected_path=entry.path,
+                    )
+            except RemoteNotFoundError as exc:
+                failed.append((entry.path, _reason(exc)))
+                remote_errors = 0
+            except RemoteError as exc:
+                failed.append((entry.path, _reason(exc)))
+                remote_errors += 1
+                if remote_errors >= 3:
+                    for remaining in selected[position + 1:]:
+                        failed.append(
+                            (
+                                remaining.path,
+                                "not tried after repeated errors",
+                            )
+                        )
+                    break
+            except VaultError as exc:
+                failed.append((entry.path, _reason(exc)))
+                remote_errors = 0
+            except OSError as exc:
+                failed.append((entry.path, _reason(exc)))
+                remote_errors = 0
+            else:
+                done.append(entry.path)
+                remote_errors = 0
+        return Report(done, [], failed)
+
+    # -- walking ---------------------------------------------------------
+
+    def _walk(
+        self,
+        source: Path,
+        source_info: Any,
+        base: str,
+    ) -> tuple[
+        list[tuple[Path, str]],
+        list[tuple[str, str]],
+        list[tuple[str, str]],
+    ]:
+        """Walk ``source`` without following links."""
+        skipped: list[tuple[str, str]] = []
+        failed: list[tuple[str, str]] = []
+        candidates: list[tuple[Path, str]] = []
+        if stat.S_ISREG(source_info.st_mode):
+            if _is_temp_name(source.name):
+                skipped.append((base, "temporary file name"))
+            else:
+                candidates.append((source, base))
+            return candidates, skipped, failed
+        vault_info = _stat_or_none(self.folder)
+        local_info = None
+        if self.remote.local_path is not None:
+            local_info = _stat_or_none(self.remote.local_path)
+        try:
+            root_entries = sorted(
+                list(os.scandir(source)), key=lambda e: e.name
+            )
+        except OSError as exc:
+            failed.append((base, _reason(exc)))
+            return candidates, skipped, failed
+        stack: list[tuple[Path, str, Iterator[Any]]] = [
+            (source, base, iter(root_entries))
+        ]
+        while stack:
+            _dir, prefix, entries = stack[-1]
+            try:
+                entry = next(entries)
+            except StopIteration:
+                stack.pop()
+                continue
+            stored = f"{prefix}/{entry.name}" if prefix else entry.name
+            try:
+                info = entry.stat(follow_symlinks=False)
+            except OSError as exc:
+                failed.append((stored, _reason(exc)))
+                continue
+            if stat.S_ISLNK(info.st_mode):
+                skipped.append((stored, "symbolic link"))
+                continue
+            if not (
+                stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)
+            ):
+                skipped.append((stored, "not a regular file or folder"))
+                continue
+            if _is_temp_name(entry.name):
+                skipped.append((stored, "temporary file name"))
+                continue
+            if vault_info is not None and _same_identity(info, vault_info):
+                skipped.append((stored, "vault folder"))
+                continue
+            if local_info is not None and _same_identity(info, local_info):
+                skipped.append((stored, "cloud target"))
+                continue
+            if stat.S_ISDIR(info.st_mode):
+                try:
+                    sub = sorted(
+                        list(os.scandir(entry.path)),
+                        key=lambda e: e.name,
+                    )
+                except OSError as exc:
+                    failed.append((stored, _reason(exc)))
+                    continue
+                stack.append((Path(entry.path), stored, iter(sub)))
+                continue
+            try:
+                _validate_path(stored)
+            except UnsafePathError as exc:
+                failed.append((stored, _reason(exc)))
+                continue
+            candidates.append((Path(entry.path), stored))
+        return candidates, skipped, failed
+
+    # -- newest index -----------------------------------------------------
+
+    def _read_newest_index(
+        self, *, update_state: bool = True
+    ) -> _NewestIndex:
+        """Return the newest readable index and unreadable numbers."""
+        names = self.remote.names("index")
+        found = _parse_index_names(names)
+        if not found:
+            raise VaultStateError("no index in the cloud")
+        highest = max(found)
+        first_error: BaseException | None = None
+        unreadable: list[tuple[int, str | None]] = []
+        work = self.folder / "work"
+        for number in sorted(found, reverse=True):
+            index: Index | None = None
+            index_id: str | None = None
+            error: BaseException | None = None
+            unreadable_id: str | None = None
+            try:
+                with _downloaded(
+                    self.remote,
+                    f"index/{number:012d}.cvlt",
+                    work,
+                    max_encrypted_size(1024**3),
+                ) as local:
+                    try:
+                        index, index_id = read_index(
+                            local, self.master_key, work
+                        )
+                    except (
+                        FormatError,
+                        TamperedError,
+                        UnsafePathError,
+                    ) as exc:
+                        error = exc
+                        try:
+                            unreadable_id = file_id(local)
+                        except (FormatError, OSError):
+                            unreadable_id = None
+                    else:
+                        if index.generation != number:
+                            error = FormatError(
+                                "index generation does not match "
+                                "its name"
+                            )
+                            try:
+                                unreadable_id = file_id(local)
+                            except (FormatError, OSError):
+                                unreadable_id = None
+            except RemoteError:
+                raise
+            except (
+                FormatError,
+                TamperedError,
+                UnsafePathError,
+            ) as exc:
+                error = exc
+                unreadable_id = None
+            if error is not None:
+                if first_error is None:
+                    first_error = error
+                unreadable.append((number, unreadable_id))
+                self.warnings.append(
+                    f"unreadable index {number:012d}: {_reason(error)}"
+                )
+                continue
+            if index is None or index_id is None:
+                raise VaultStateError("no readable index in the cloud")
+            if index.vault_id != self.vault_id:
+                raise TamperedError("index belongs to another vault")
+            if update_state:
+                state = _read_state(self.folder / "state.json")
+                if index.generation < state["generation"] or (
+                    index.generation == state["generation"]
+                    and index_id != state["index_id"]
+                ):
+                    raise TamperedError(
+                        "the cloud holds an older or different version "
+                        "of the vault"
+                    )
+                if index.generation > state["generation"] and (
+                    state["generation"],
+                    state["index_id"],
+                ) not in index.history:
+                    raise TamperedError(
+                        "the newest version in the cloud does not "
+                        "build on the one this computer knows, so "
+                        "files uploaded from here may be missing (or "
+                        "it was not used for more than 1000 uploads); "
+                        "use init --recover with a new vault folder, "
+                        "then upload them again"
+                    )
+                _write_state(
+                    self.folder,
+                    index.generation,
+                    index_id,
+                    [
+                        pair
+                        for pair in state["unfinished"]
+                        if pair[0] > index.generation
+                    ],
+                )
+            return _NewestIndex(
+                index=index,
+                index_id=index_id,
+                highest=highest,
+                unreadable=tuple(unreadable),
+            )
+        if first_error is not None:
+            raise first_error
+        raise VaultStateError("no readable index in the cloud")
+
+    def _missing_paths(self, index: Index) -> list[str]:
+        """Return sorted paths whose object is not in ``objects/``."""
+        present = set(self.remote.names("objects"))
+        return sorted(
+            entry.path
+            for entry in index.files.values()
+            if f"{entry.object_id}.cvlt" not in present
+        )
+
+    def _warn_missing_objects(self, index: Index) -> None:
+        """Warn about stored files whose object is not in the cloud."""
+        for path in self._missing_paths(index):
+            self.warnings.append(f"missing in the cloud: {path}")
+
+    def _add_missing_warnings(
+        self, missing_paths: list[str], done: list[str]
+    ) -> None:
+        """Add missing-object warnings for paths not sent in this run."""
+        sent = set(done)
+        for path in missing_paths:
+            if path not in sent:
+                self.warnings.append(f"missing in the cloud: {path}")
+
+
+def create_vault(
+    folder: Path,
+    remote: str,
+    passphrase: str,
+    *,
+    params: KdfParams = KdfParams(),
+) -> str:
+    """Create a new vault; return its recovery code."""
+    _passphrase_for_creation(passphrase)
+    target = Remote(remote)
+    folder = _resolve(folder)
+    _check_overlap(folder, target)
+    existed = _check_new_folder(folder)
+    if not target.is_empty():
+        raise VaultStateError("the cloud target is not empty")
+    made: list[Path] = []
+    sending_index = False
+    try:
+        _make_folder_tree(folder, made, existed=existed)
+        _check_folder_empty(folder)
+        key = create_key_file(
+            folder / "vault.key", passphrase, params=params
+        )
+        made.append(folder / "vault.key")
+        _write_config(folder, target.target, vault_id(key))
+        made.append(folder / "config.json")
+        os.mkdir(folder / "work", 0o700)
+        work = folder / "work"
+        made.append(work)
+        local_index = work / "000000000001.cvlt"
+        index_id = write_index(
+            Index(vault_id=vault_id(key), generation=1, files={}),
+            local_index,
+            key,
+            work,
+        )
+        made.append(local_index)
+        if not target.is_empty():
+            raise VaultStateError("the cloud target is not empty")
+        sending_index = True
+        target.upload(local_index, "index/000000000001.cvlt")
+        _verify_uploaded(
+            target,
+            "index/000000000001.cvlt",
+            local_index,
+            work,
+            max_encrypted_size(1024**3),
+        )
+        try:
+            os.unlink(local_index)
+        except OSError:
+            pass
+        _write_state(folder, 1, index_id, [])
+        made.append(folder / "state.json")
+    except BaseException as first:
+        _remove_made(made, folder / "work")
+        if sending_index:
+            try:
+                target.delete("index/000000000001.cvlt")
+            except Exception:
+                if isinstance(first, Exception):
+                    reason = str(first) or first.__class__.__name__
+                    raise VaultStateError(
+                        reason
+                        + "; delete index/000000000001.cvlt in the "
+                        "cloud target before you try again"
+                    ) from first
+                first.add_note(
+                    "delete index/000000000001.cvlt in the cloud "
+                    "target before you try again"
+                )
+        raise
+    return to_recovery_code(key)
+
+
+def recover_vault(
+    folder: Path,
+    remote: str,
+    recovery_code: str,
+    passphrase: str,
+    *,
+    params: KdfParams = KdfParams(),
+) -> list[str]:
+    """Recover a vault from a recovery code; return warnings."""
+    key = from_recovery_code(recovery_code)
+    _passphrase_for_creation(passphrase)
+    target = Remote(remote)
+    folder = _resolve(folder)
+    _check_overlap(folder, target)
+    existed = _check_new_folder(folder)
+    temp_dir = tempfile.mkdtemp(prefix="cloudvault-recover-")
+    warnings: list[str] = []
+    try:
+        os.mkdir(Path(temp_dir) / "work", 0o700)
+        helper = Vault(Path(temp_dir), target, key)
+        try:
+            newest = helper._read_newest_index(update_state=False)
+        except TamperedError as exc:
+            noted = TamperedError(
+                "the recovery code does not belong to this vault, "
+                "or the data was changed"
+            )
+            for warning in helper.warnings:
+                noted.add_note(warning)
+            raise noted from exc
+        except BaseException as exc:
+            for warning in helper.warnings:
+                exc.add_note(warning)
+            raise
+        index = newest.index
+        index_id = newest.index_id
+        warnings = list(helper.warnings)
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+    made: list[Path] = []
+    try:
+        _make_folder_tree(folder, made, existed=existed)
+        _check_folder_empty(folder)
+        create_key_file(
+            folder / "vault.key",
+            passphrase,
+            master_key=key,
+            params=params,
+        )
+        made.append(folder / "vault.key")
+        _write_config(folder, target.target, vault_id(key))
+        made.append(folder / "config.json")
+        os.mkdir(folder / "work", 0o700)
+        work = folder / "work"
+        made.append(work)
+        _write_state(folder, index.generation, index_id, [])
+        made.append(folder / "state.json")
+    except BaseException:
+        _remove_made(made, folder / "work")
+        raise
+    return warnings
+
+
+def open_vault(folder: Path, passphrase: str) -> Vault:
+    """Open an existing vault."""
+    folder = _resolve(folder)
+    config = _read_config(folder / "config.json")
+    try:
+        key = load_key_file(folder / "vault.key", passphrase)
+    except OSError as exc:
+        raise VaultStateError("cannot read the key file") from exc
+    if config["vault_id"] != vault_id(key):
+        raise VaultStateError("config does not match the key file")
+    try:
+        target = Remote(config["remote"])
+    except ValueError as exc:
+        raise VaultStateError("invalid remote in config") from exc
+    return Vault(folder, target, key, vault_id_value=config["vault_id"])
+
+
+# -- JSON files ----------------------------------------------------------
+
+
+def _write_json_file(path: Path, document: dict[str, Any]) -> None:
+    """Write ``document`` as JSON to ``path`` atomically."""
+    data = json.dumps(
+        document, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    fd: int | None = None
+    tmp_name: str | None = None
+    try:
+        with hold_interrupts():
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=TEMP_PREFIX, dir=os.path.realpath(path.parent)
+            )
+        write_all(fd, data)
+        fd_to_finish = fd
+        fd = None
+        finish_temp_file(fd_to_finish, tmp_name, path, overwrite=True)
+        tmp_name = None
+    except BaseException:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp_name is not None:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+        raise
+
+
+def _write_config(
+    folder: Path, remote: str, vault_id_value: str
+) -> None:
+    """Write ``config.json`` in ``folder``."""
+    _write_json_file(
+        folder / "config.json",
+        {
+            "format": "cloudvault-config",
+            "remote": remote,
+            "vault_id": vault_id_value,
+            "version": 1,
+        },
+    )
+
+
+def _write_state(
+    folder: Path, generation: int, index_id: str, unfinished: list[Any]
+) -> None:
+    """Write ``state.json`` in ``folder`` without lowering the generation."""
+    if not _is_int(generation) or not 1 <= generation <= _GENERATION_MAX:
+        raise VaultStateError("invalid state")
+    if not _is_lower_hex32(index_id):
+        raise VaultStateError("invalid state")
+    if not _is_valid_unfinished(unfinished):
+        raise VaultStateError("invalid state")
+    state_path = folder / "state.json"
+    if os.path.lexists(state_path):
+        existing = _read_state(state_path)
+        if existing["generation"] > generation:
+            raise VaultStateError(
+                "state.json already has a higher generation"
+            )
+    _write_json_file(
+        state_path,
+        {
+            "format": "cloudvault-state",
+            "generation": generation,
+            "index_id": index_id,
+            "unfinished": [
+                [gen, oid]
+                for gen, oid in sorted(
+                    {(pair[0], pair[1]) for pair in unfinished}
+                )
+            ],
+            "version": 1,
+        },
+    )
+
+
+def _is_valid_unfinished(value: Any) -> bool:
+    """Return whether ``value`` is a valid ``unfinished`` list."""
+    if not isinstance(value, list) or len(value) > 1000:
+        return False
+    seen: set[tuple[int, str]] = set()
+    for pair in value:
+        if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+            return False
+        number, index_id = pair
+        if not _is_int(number) or not 1 <= number <= _GENERATION_MAX:
+            return False
+        if not _is_lower_hex32(index_id):
+            return False
+        if (number, index_id) in seen:
+            return False
+        seen.add((number, index_id))
+    return True
+
+
+def _read_json_file(path: Path) -> Any:
+    """Read a small JSON file, raising ``VaultStateError`` on any problem."""
+    try:
+        fd = open_regular(path, VaultStateError)
+    except OSError as exc:
+        raise VaultStateError(f"cannot read {path.name}") from exc
+    try:
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(8192, _MAX_JSON_SIZE + 1 - total))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _MAX_JSON_SIZE:
+                raise VaultStateError(f"{path.name} is too large")
+            chunks.append(chunk)
+    finally:
+        os.close(fd)
+    try:
+        return json.loads(
+            b"".join(chunks), object_pairs_hook=_reject_duplicates
+        )
+    except VaultStateError:
+        raise
+    except (ValueError, UnicodeDecodeError, RecursionError) as exc:
+        raise VaultStateError(f"invalid {path.name}") from exc
+
+
+def _read_config(path: Path) -> dict[str, Any]:
+    """Read and validate ``config.json``."""
+    document = _read_json_file(path)
+    if not isinstance(document, dict) or set(document) != {
+        "format",
+        "remote",
+        "vault_id",
+        "version",
+    }:
+        raise VaultStateError("invalid config")
+    if (
+        document["format"] != "cloudvault-config"
+        or not _is_int(document["version"])
+        or document["version"] != 1
+        or not isinstance(document["remote"], str)
+        or not _is_lower_hex32(document["vault_id"])
+    ):
+        raise VaultStateError("invalid config")
+    return document
+
+
+def _read_state(path: Path) -> dict[str, Any]:
+    """Read and validate ``state.json``."""
+    document = _read_json_file(path)
+    if not isinstance(document, dict) or set(document) != {
+        "format",
+        "generation",
+        "index_id",
+        "unfinished",
+        "version",
+    }:
+        raise VaultStateError("invalid state")
+    if (
+        document["format"] != "cloudvault-state"
+        or not _is_int(document["version"])
+        or document["version"] != 1
+        or not _is_int(document["generation"])
+        or not 1 <= document["generation"] <= _GENERATION_MAX
+        or not _is_lower_hex32(document["index_id"])
+        or not _is_valid_unfinished(document["unfinished"])
+    ):
+        raise VaultStateError("invalid state")
+    return document
+
+
+def _reject_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Build a dict, rejecting duplicate JSON object fields."""
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise VaultStateError("duplicate field in JSON file")
+        result[key] = value
+    return result
+
+
+# -- downloads and comparison --------------------------------------------
+
+
+@contextlib.contextmanager
+def _downloaded(
+    remote: Remote, name: str, work: Path, max_size: int
+) -> Iterator[Path]:
+    """Download ``name`` to a fresh name in ``work``, then remove it."""
+    while True:
+        candidate = work / f"dl-{os.urandom(8).hex()}.cvlt"
+        if not os.path.lexists(candidate):
+            break
+    remote.download(name, candidate, max_size)
+    try:
+        yield candidate
+    finally:
+        try:
+            os.unlink(candidate)
+        except OSError:
+            pass
+
+
+def _verify_uploaded(
+    remote: Remote, name: str, local: Path, work: Path, max_size: int
+) -> None:
+    """Download ``name`` again and compare it byte for byte."""
+    with _downloaded(remote, name, work, max_size) as downloaded:
+        if not _same_bytes(local, downloaded):
+            raise RemoteError("uploaded file does not match local file")
+
+
+def _same_bytes(first: Path, second: Path) -> bool:
+    """Return whether two regular files have identical bytes."""
+    try:
+        fd1 = open_regular(first, RemoteError)
+    except OSError:
+        return False
+    try:
+        fd2 = open_regular(second, RemoteError)
+    except OSError:
+        try:
+            os.close(fd1)
+        except OSError:
+            pass
+        return False
+    try:
+        while True:
+            a = os.read(fd1, 65536)
+            b = os.read(fd2, 65536)
+            if a != b:
+                return False
+            if not a:
+                return True
+    finally:
+        os.close(fd1)
+        os.close(fd2)
+
+
+# -- restore folder helpers -----------------------------------------------
+
+
+def _make_destination(destination: Path) -> None:
+    """Create ``destination`` and missing parents, each with mode 0700."""
+    current = Path(destination.anchor)
+    for part in destination.parts[1:]:
+        current = current / part
+        try:
+            os.mkdir(current, 0o700)
+        except FileExistsError:
+            try:
+                info = os.stat(current)
+            except OSError:
+                raise NotADirectoryError(f"not a folder: {current}")
+            if not stat.S_ISDIR(info.st_mode):
+                raise NotADirectoryError(f"not a folder: {current}")
+
+
+def _ensure_restore_dirs(
+    destination: Path,
+    stored_path: str,
+    protected: list[Path] | tuple[Path, ...] = (),
+) -> list[Path]:
+    """Create missing folders below ``destination`` with mode 0700."""
+    protected_infos = [
+        info for info in (_stat_or_none(p) for p in protected) if info
+    ]
+    folders: list[Path] = []
+    try:
+        info = os.stat(destination)
+    except FileNotFoundError:
+        if os.path.lexists(destination):
+            raise NotADirectoryError(f"not a folder: {destination}")
+        _make_destination(destination)
+        info = os.stat(destination)
+    except OSError:
+        raise
+    if not stat.S_ISDIR(info.st_mode):
+        raise NotADirectoryError(f"not a folder: {destination}")
+    if any(_same_identity(info, other) for other in protected_infos):
+        raise PermissionError(
+            errno.EACCES, "the folder belongs to the vault"
+        )
+    folders.append(destination)
+    current = destination
+    for part in stored_path.split("/")[:-1]:
+        current = current / part
+        try:
+            info = os.lstat(current)
+        except FileNotFoundError:
+            os.mkdir(current, 0o700)
+        except OSError:
+            raise
+        else:
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+                raise NotADirectoryError(f"not a folder: {current}")
+            if any(
+                _same_identity(info, other) for other in protected_infos
+            ):
+                raise PermissionError(
+                    errno.EACCES, "the folder belongs to the vault"
+                )
+        folders.append(current)
+    return folders
+
+
+def _clean_stale_temps(folders: list[Path]) -> None:
+    """Remove old temporary files from ``folders``."""
+    now = time.time_ns()
+    for folder in folders:
+        try:
+            entries = list(os.scandir(folder))
+        except OSError:
+            continue
+        for entry in entries:
+            if not _is_temp_name(entry.name):
+                continue
+            try:
+                info = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if stat.S_ISREG(info.st_mode) and (
+                now - info.st_ctime_ns > _DAY_NS
+            ):
+                try:
+                    os.unlink(entry.path)
+                except OSError:
+                    pass
+
+
+# -- small helpers --------------------------------------------------------
+
+
+def _check_new_folder(folder: Path) -> bool:
+    """Return whether ``folder`` existed; raise if not missing or empty."""
+    try:
+        info = os.lstat(folder)
+    except FileNotFoundError:
+        return False
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        raise VaultStateError("vault folder exists and is not a folder")
+    if list(os.scandir(folder)):
+        raise VaultStateError("vault folder already exists and is not empty")
+    return True
+
+
+def _check_folder_empty(folder: Path) -> None:
+    """Raise ``VaultStateError`` unless ``folder`` is empty."""
+    if list(os.scandir(folder)):
+        raise VaultStateError("vault folder already exists and is not empty")
+
+
+def _make_folder_tree(
+    folder: Path, made: list[Path], *, existed: bool
+) -> None:
+    """Create ``folder`` and missing parents, each with mode 0700.
+
+    Newly created folders are appended to ``made`` in order; a
+    ``FileExistsError`` for a parent that is a folder is fine.
+    """
+    current = Path(folder.anchor)
+    for part in folder.parts[1:]:
+        current = current / part
+        try:
+            os.mkdir(current, 0o700)
+        except FileExistsError:
+            try:
+                info = os.stat(current)
+            except OSError:
+                raise VaultStateError(
+                    "vault folder exists and is not a folder"
+                )
+            if not stat.S_ISDIR(info.st_mode):
+                raise VaultStateError(
+                    "vault folder exists and is not a folder"
+                )
+        else:
+            made.append(current)
+    if existed:
+        os.chmod(folder, 0o700)
+
+
+def _remove_made(made: list[Path], work: Path) -> None:
+    """Remove only the files and folders in ``made``, in reverse order."""
+    for path in reversed(made):
+        try:
+            info = os.lstat(path)
+        except OSError:
+            continue
+        if stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode):
+            if path == work:
+                try:
+                    for entry in list(os.scandir(path)):
+                        if entry.is_dir(follow_symlinks=False):
+                            shutil.rmtree(entry.path, ignore_errors=True)
+                        else:
+                            try:
+                                os.unlink(entry.path)
+                            except OSError:
+                                pass
+                except OSError:
+                    pass
+            try:
+                os.rmdir(path)
+            except OSError:
+                pass
+        else:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+
+def _check_overlap(folder: Path, target: Remote) -> None:
+    """Raise ``ValueError`` if folder and a local target overlap."""
+    if target.local_path is None:
+        return
+    if _inside(folder, target.local_path) or _inside(
+        target.local_path, folder
+    ):
+        raise ValueError(
+            "vault folder and cloud target must not overlap"
+        )
+
+
+def _inside(path: Path, root: Path) -> bool:
+    """Return whether ``path`` is ``root`` or below it."""
+    root_real = os.path.realpath(root)
+    path_real = os.path.realpath(path)
+    root_parts = Path(root_real).parts
+    path_parts = Path(path_real).parts
+    if len(path_parts) >= len(root_parts) and (
+        path_parts[: len(root_parts)] == root_parts
+    ):
+        return True
+    root_info = _stat_or_none(root)
+    if root_info is None:
+        return False
+    current = path_real
+    while True:
+        try:
+            info = os.stat(current)
+        except OSError:
+            pass
+        else:
+            if _same_identity(info, root_info):
+                return True
+        parent = os.path.dirname(current)
+        if parent == current:
+            return False
+        current = parent
+
+
+def _parse_index_names(names: list[str]) -> dict[int, str]:
+    """Return ``{number: name}`` for valid index names."""
+    found: dict[int, str] = {}
+    for name in names:
+        match = _INDEX_RE.fullmatch(name)
+        if match:
+            found[int(match.group(1))] = name
+    return found
+
+
+def _is_temp_name(name: str) -> bool:
+    """Return whether ``name`` matches the temporary file pattern."""
+    return (
+        name.startswith(TEMP_PREFIX)
+        and len(name) == len(TEMP_PREFIX) + 8
+        and _TEMP_CHARS.issuperset(name[len(TEMP_PREFIX):])
+    )
+
+
+def _stat_or_none(path: Path) -> Any:
+    """Return ``os.stat(path)``, or ``None`` if it cannot be statted."""
+    try:
+        return os.stat(path)
+    except OSError:
+        return None
+
+
+def _same_identity(first: Any, second: Any) -> bool:
+    """Return whether two stat results are the same file."""
+    return first.st_dev == second.st_dev and first.st_ino == second.st_ino
+
+
+def _is_int(value: Any) -> bool:
+    """Return whether ``value`` is an int but not a bool."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_lower_hex32(value: Any) -> bool:
+    """Return whether ``value`` is 32 lower-case hex digits."""
+    return (
+        isinstance(value, str)
+        and len(value) == 32
+        and _HEX_DIGITS.issuperset(value)
+    )
+
+
+def _reason(exc: BaseException) -> str:
+    """Return a short reason for ``exc`` for reports and warnings."""
+    if isinstance(exc, OSError) and exc.strerror:
+        return exc.strerror
+    text = str(exc)
+    return text if text else exc.__class__.__name__

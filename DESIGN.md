@@ -1,4 +1,6 @@
-# CloudVault: security design, stage 1 (keys and encrypted files)
+# CloudVault: security design
+
+Stage 1 is keys and encrypted files. Stage 2 is the encrypted index, the transfer with rclone and the commands.
 
 Goal: files are encrypted on this computer before they go to a cloud provider. The provider, or anyone who steals its data, cannot read contents, names or folders (what stays visible is listed under Threats). Only standard building blocks from the Python library `cryptography` are used; nothing here invents a cipher.
 
@@ -7,9 +9,9 @@ Goal: files are encrypted on this computer before they go to a cloud provider. T
 Protected against: a leak or a curious provider; changed, cut, extended, mixed or swapped data inside an encrypted file.
 Not protected against:
 - Malware on this computer; a stolen key file together with its passphrase; loss of both the passphrase and the recovery code.
-- Old copies of the key file: changing the passphrase does not change the master key, so an older copy still opens everything with the older passphrase. A stolen recovery code opens everything by itself and cannot be revoked. After such a leak the only remedy is a new master key and encrypting all files again, which stage 1 does not offer.
+- Old copies of the key file: changing the passphrase does not change the master key, so an older copy still opens everything with the older passphrase. A stolen recovery code opens everything by itself and cannot be revoked. After such a leak the only remedy is a new master key and encrypting all files again, in a new vault.
 - The provider still sees the number of files, when they change, and their rounded-up size (see "Hiding the size"). A rounded size, or the rounded sizes of a whole group of files, can still hint at a known file.
-- Deleted files, and old versions put back in place of new ones, are not detected in stage 1 (the encrypted index of stage 2 does that). Two whole files that were swapped are valid files: they are only noticed when `decrypt_file` is given `expected_path`, so callers must give it whenever they know which file they asked for.
+- Deleted files, and old versions put back in place of new ones, are not detected by the encrypted file format alone; the encrypted index of stage 2 does that, compared with the newest state this computer has seen. Two whole files that were swapped are valid files: they are only noticed when `decrypt_file` is given `expected_path`, so callers must give it whenever they know which file they asked for.
 - Changes through a memory mapping while a file is being encrypted. Databases and running virtual machines must be closed first.
 
 ## Errors (`cloudvault/errors.py`)
@@ -20,9 +22,9 @@ An error raised because of a passphrase that cannot be encoded has neither `__ca
 
 ## Replacing files safely (`cloudvault/_files.py`)
 
-- Temporary files are made in the target folder with `tempfile.mkstemp` and the fixed prefix `.cloudvault-tmp-` (mode 0600), so the longest allowed file names work and leftovers can be recognised. A crash can leave one behind, during decryption with readable content. Stage 2 does not upload names that match the prefix followed by exactly 8 characters of `a-z0-9_`, reports every file it skips, and removes such files only when they are regular files, older than a day and not in use. `create_key_file` refuses a file name that starts with the prefix (`ValueError`).
+- Temporary files are made in the target folder with `tempfile.mkstemp` and the fixed prefix `.cloudvault-tmp-` (mode 0600), so the longest allowed file names work and leftovers can be recognised. A crash can leave one behind, during decryption with readable content. The folder is given to `mkstemp` as a real path (`os.path.realpath`), because `mkstemp` would otherwise remove `..` as text and could choose another folder. SIGINT, SIGTERM and SIGHUP are held back while the file is made and its name is noted. Stage 2 does not upload names that match the prefix followed by exactly 8 characters of `a-z0-9_`, reports every file it skips, and when restoring removes such files only when they are regular files that have not changed for a day. `create_key_file` refuses a file name that starts with the prefix (`ValueError`).
 - Order: write everything; set the modification time, if any (a file system that refuses this, EPERM, EINVAL, ENOSYS or EOPNOTSUPP, does not stop the restore); fsync the file; open and fsync the folder (an error here is raised while nothing has changed yet; EINVAL, ENOSYS and EOPNOTSUPP, "this file system cannot do that", are ignored); `os.replace` or `os.link`; fsync the folder again. An `OSError` of this last sync is ignored, because the change has already happened: an `OSError`, `ValueError` or `VaultError` always means that the target is as it was. After an interruption (`KeyboardInterrupt`) the target is either completely the old one or completely the new one, and temporary files are removed.
-- Without overwriting: `os.link(temporary, target)`, then remove the temporary name (an error while removing it is ignored). On file systems without hard links (EPERM, EOPNOTSUPP, ENOSYS, EMLINK) reserve the target with O_CREAT | O_EXCL, mode 0600, then `os.replace`; if that fails, remove the reserved target, but only if it is still the same file (device and inode). SIGINT is held back with `signal.pthread_sigmask` during these steps; in a program with several threads another thread can still receive it. A crash exactly in between leaves an empty target, and a file that another program puts there in the tiny moment between the two steps is replaced.
+- Without overwriting: `os.link(temporary, target)`, then remove the temporary name (an error while removing it is ignored). On file systems without hard links (EPERM, EOPNOTSUPP, ENOSYS, EMLINK) reserve the target with O_CREAT | O_EXCL, mode 0600, then `os.replace`; if that fails, remove the reserved target, but only if it is still the same file (device and inode). SIGINT, SIGTERM and SIGHUP are held back with `signal.pthread_sigmask` during these steps; in a program with several threads another thread can still receive it. A crash exactly in between leaves an empty target, and a file that another program puts there in the tiny moment between the two steps is replaced.
 - Opening a source: O_RDONLY | O_NOFOLLOW | O_NONBLOCK, then fstat. A symbolic link (ELOOP), a socket (ENXIO) or anything else that is not a regular file gives the documented error.
 
 ## Keys (`cloudvault/keys.py`)
@@ -31,7 +33,7 @@ An error raised because of a passphrase that cannot be encoded has neither `__ca
 - Key file: JSON, mode 0600, created with O_EXCL so that an existing one is never overwritten:
   `{"format": "cloudvault-key", "version": 1, "vault_id": <32 hex>, "kdf": {"name": "argon2id", "salt": <32 hex>, "memory_kib": int, "iterations": int, "lanes": int}, "nonce": <24 hex>, "wrapped_key": <96 hex>}`
 - Wrapping: `kek = Argon2id(passphrase in Unicode NFC as UTF-8, salt = 16 random bytes, length 32)`, then AES-256-GCM with a random 12-byte nonce. Additional data is the JSON of all fields except `nonce` and `wrapped_key`, with `sort_keys=True, separators=(",", ":")`, as UTF-8.
-- Default cost: memory 262144 KiB, 3 iterations, 4 lanes. When loading, before any Argon2 work: every field has the right type and length, memory between 8 * lanes and 1048576 KiB, iterations 1 to 20, lanes 1 to 16; otherwise `KeyFileError`. A key file larger than 64 KiB is refused. A key file that is a symbolic link, a folder, a pipe or anything else that is not a regular file gives `KeyFileError` without blocking; a missing one stays `FileNotFoundError`. After creating a key file, its folder is synced too (EINVAL, ENOSYS and EOPNOTSUPP are ignored). A crash while creating can leave an incomplete key file; its key was never handed out, so it may be deleted. A failed authentication gives the message "wrong passphrase or damaged key file".
+- Default cost: memory 262144 KiB, 3 iterations, 4 lanes. When loading, before any Argon2 work: every field has the right type and length, memory between 8 * lanes and 1048576 KiB, iterations 1 to 20, lanes 1 to 16; otherwise `KeyFileError`. A key file larger than 64 KiB is refused. A key file that is a symbolic link, a folder, a pipe or anything else that is not a regular file gives `KeyFileError` without blocking; a missing one stays `FileNotFoundError`. After creating a key file, its folder is synced too (EINVAL, ENOSYS and EOPNOTSUPP are ignored). After an error or an interruption no key file is left. A crash while creating can leave an incomplete key file; its key was never handed out, so it may be deleted. A failed authentication gives the message "wrong passphrase or damaged key file".
 - `vault_id = HKDF-SHA256(master key, salt = none, info = b"cloudvault v1 vault id", 16 bytes)` as hex, so a key file restored from the recovery code belongs to the same vault. It reveals nothing about the key. Loading does not compare it.
 - A new passphrase has at least 12 characters after normalisation, else `ValueError`. Loading does not check the length.
 - Changing the passphrase: load with the old one, wrap the same master key again with a new salt and nonce, keep `vault_id`, replace the file atomically (see "Replacing files safely"). If an error is raised, the old file is as it was and no temporary file remains. After an interrupted change, try the new passphrase first, then the old one.
@@ -43,6 +45,7 @@ API:
 - `create_key_file(path: Path, passphrase: str, *, master_key: bytes | None = None, params: KdfParams = KdfParams()) -> bytes`: returns the master key; `FileExistsError` if the path exists. `master_key` is given when restoring from a recovery code and must be 32 bytes, else `ValueError`.
 - `load_key_file(path: Path, passphrase: str) -> bytes`
 - `change_passphrase(path: Path, old: str, new: str, *, params: KdfParams = KdfParams()) -> None`
+- `vault_id(master_key: bytes) -> str`
 - `to_recovery_code(master_key: bytes) -> str`, `from_recovery_code(code: str) -> bytes`
 
 ## Encrypted file, version 1 (`cloudvault/container.py`)
@@ -71,14 +74,132 @@ All numbers are big-endian. Every encryption, also of the same file again, creat
 - When reading, the length of all decrypted chunks together must equal `padded_size(size)` and every byte after the first `size` bytes must be zero, else `TamperedError`. Only the first `size` bytes are written.
 - When encrypting, exactly `size` bytes are read, then one more read must find the end of the file; anything else is a `SourceChangedError`. A file that keeps growing therefore cannot keep the encryption running.
 - Allowed when reading: `0 <= size < 2**63` and `-(2**63) * 10**9 <= mtime_ns < 2**63 * 10**9` (every time a Linux file system can report), else `FormatError`. Permissions such as the executable bit are not stored; restored files have mode 0600.
-- Path: relative, with "/" between parts, at most 4096 characters; not empty, no NUL, no part that is empty, "." or "..", else `UnsafePathError`. Checked when encrypting and again when reading. Names that are not valid UTF-8 (surrogate escapes) survive the round trip.
+- Path: relative, with "/" between parts, at most 4096 characters; not empty, no NUL, no part that is empty, "." or "..", else `UnsafePathError`. Checked when encrypting and again when reading. Names that are not valid UTF-8 (surrogate escapes U+DC80 to U+DCFF) survive the round trip; other surrogates give `UnsafePathError`, because no file name can contain them.
 - A structure that is too short or has a wrong magic, version or metadata length gives `FormatError`. Everything that fails authentication, including a file cut inside or between chunks, gives `TamperedError`.
 
 Writing: output goes to a temporary file (mode 0600) in the target folder and gets its final name only when everything has been written, checked and synced to disk. On any error the temporary file is removed and the target is as it was. Unchecked plaintext never appears under the final name. Memory use does not depend on the file size.
 
 API:
 - `Metadata(path: str, size: int, mtime_ns: int)`: frozen dataclass
-- `encrypt_file(source: Path, target: Path, master_key: bytes, stored_path: str) -> Metadata`: reads a regular file only (`ValueError` for anything else, symbolic links included, without blocking on a pipe); size and time come from the open file; if the number of bytes read, the size, the modification time or the change time (`st_ctime_ns`) differ at the end: `SourceChangedError`. On file systems with coarse times (USB sticks) a change right after another one could go unnoticed, so if `st_ctime_ns` is a whole second and less than 2 seconds old, first wait until it is 2 seconds old (never longer than 2 seconds) and read the values again. An existing target is replaced. Source and target being the same file is a `ValueError`, here and in `decrypt_file`.
+- `encrypt_file(source: Path, target: Path, master_key: bytes, stored_path: str) -> Metadata`: reads a regular file only (`ValueError` for anything else, symbolic links included, without blocking on a pipe); size and time come from the open file; if the number of bytes read, the size, the modification time or the change time (`st_ctime_ns`) differ at the end: `SourceChangedError`. On file systems with coarse times (such as FAT) a change right after another one could go unnoticed. So if `st_ctime_ns` is a whole second, less than 2 seconds old and at most 2 seconds in the future (a file server whose clock is ahead), wait until it is 2 seconds old, but never longer than 2 seconds, and read the values again; if the size or a time changed meanwhile, the file is being written: `SourceChangedError`. This cannot see everything: two changes within the same time step of a file system that does not use whole seconds (exFAT, for example) can go unnoticed. An existing target is replaced. Source and target being the same file is a `ValueError`, here and in `decrypt_file`.
 - `read_metadata(source: Path, master_key: bytes) -> Metadata`: does not read the chunks. For this and `decrypt_file`, a source that is a symbolic link or not a regular file gives `FormatError` without blocking; a missing one stays `FileNotFoundError`.
 - `decrypt_file(source: Path, target: Path, master_key: bytes, *, overwrite: bool = False, expected_path: str | None = None) -> Metadata`: if `expected_path` is given and differs from the stored path, `TamperedError` before anything is written. Without `overwrite`, an existing target gives `FileExistsError` and stays unchanged, also when it appears while decrypting. Sets the modification time from the metadata. The stored path is only returned, never used to choose where to write.
 - A master key that is not 32 bytes gives `ValueError`.
+
+## Stage 2: index, transfer and commands
+
+### Errors added to `cloudvault/errors.py`
+
+- `RemoteError(VaultError)`: rclone is missing, failed, or did not do what it reported.
+- `RemoteNotFoundError(RemoteError)`: the requested file does not exist in the cloud.
+- `VaultStateError(VaultError)`: the vault folder is missing, incomplete, damaged, already exists or is in use, or the vault was changed by another computer.
+
+### Layout
+
+Vault folder on this computer (mode 0700, files 0600; default `~/.local/share/cloudvault`):
+
+| Name | Content |
+|---|---|
+| `vault.key` | key file of stage 1 |
+| `config.json` | `{"format":"cloudvault-config","version":1,"remote":str,"vault_id":<32 hex>}` |
+| `state.json` | `{"format":"cloudvault-state","version":1,"generation":int,"index_id":<32 hex>,"unfinished":[[int, <32 hex>], ...]}`: the newest index this computer has seen, and number and id of the indexes it began to send without finishing (the newest 1000). A lower generation is never written over a higher one |
+| `lock` | locked with `fcntl.flock` (exclusive, not waiting) during every operation; if taken: `VaultStateError`. Made by the first operation |
+| `work/` | encrypted files on their way and, for a moment, the readable index. Emptied at the start of every operation, which is safe because the lock is held |
+
+In the cloud, below the chosen rclone target:
+
+| Name | Content |
+|---|---|
+| `objects/<file id>.cvlt` | one encrypted file (stage 1 format); the name is its own random 16-byte file id as 32 lower-case hex digits |
+| `index/<generation>.cvlt` | the encrypted index; the generation is written with exactly 12 decimal digits |
+
+The key file, `config.json` and `state.json` are never sent.
+
+### Transfer (`cloudvault/remote.py`)
+
+- `Remote(target: str)`. `target` is an rclone target such as `gdrive:backup` or a local folder. Empty, containing NUL or starting with "-" is a `ValueError`. A target that starts with `:local` is a `ValueError` that asks for the plain path. A target that starts with "/" or contains no ":" is a local folder and is made absolute with `os.path.abspath`; the attribute `local_path` is then that `Path`, otherwise `None`. The attribute `target` is the resulting string.
+- Address of a name: the target, then "/" unless the target already ends with "/" or ":", then the name.
+- rclone is started with `subprocess.run` and a list of arguments, never through a shell: `["rclone", <subcommand>, "--ask-password=false", "--progress=false", <options>, "--", <arguments>]`, stdin is `DEVNULL`, output captured. The environment is passed on unchanged, so the user's rclone settings apply. A missing program gives `RemoteError("rclone is not installed")`.
+- Exit code 3 or 4 means "not found". Every other code except 0 is a `RemoteError` whose message has the subcommand, the exit code and the last non-empty line of the error output (decoded with `errors="replace"`). A failure is never read as "empty" or "not found".
+- `upload(local: Path, name: str) -> None`: `copyto --ignore-times` (without it rclone may skip a file that has the same size). Exit codes 3 and 4 are a plain `RemoteError` here. Afterwards `size(name)` must equal the local size, else `RemoteError`: rclone settings such as a dry run or a filter can make it report success without sending anything.
+- `size(name: str) -> int | None`: `lsjson --stat`; `None` if not found. Output that is not a JSON object with an integer `Size` of 0 or more and `IsDir` false is a `RemoteError`.
+- `download(name: str, local: Path, max_size: int) -> None`: `cat`, started with `subprocess.Popen`; its output is written to `local`, which is made with O_EXCL | O_NOFOLLOW and mode 0600 (`FileExistsError` if it exists). Not found gives `RemoteNotFoundError`. More than `max_size` bytes: rclone is stopped, `TamperedError`. After any error or interruption rclone no longer runs and `local` is removed. So the provider can neither fill the disk nor put a folder or a link in place of a file.
+- `delete(name: str) -> None`: `deletefile`; not found is fine.
+- `names(folder: str) -> list[str]`: `lsf --files-only`, the names directly in that folder, sorted; a missing folder gives `[]`.
+- `is_empty() -> bool`: `lsf` of the target itself gives no output or "not found", or lists nothing but the folders `index` and `objects`, and both are empty (a failed `init` can leave these behind).
+
+### Index (`cloudvault/index.py`)
+
+- `IndexEntry(path: str, object_id: str, size: int, mtime_ns: int)`: frozen dataclass.
+- `Index(vault_id: str, generation: int, files: dict[str, IndexEntry], history: tuple[tuple[int, str], ...] = ())`: frozen dataclass. The keys of `files` are the paths. `history` has the generation and index id of the versions this one builds on, oldest first, at most the newest 1000.
+- `index_key(master_key: bytes) -> bytes = HKDF-SHA256(master key, salt = none, info = b"cloudvault v1 index", 32 bytes)`. The index is encrypted with the stage 1 format, but with this key in place of the master key, so an ordinary encrypted file can never be passed off as an index or the other way round. The stored path is `index`.
+- JSON, ASCII, `sort_keys=True, separators=(",", ":")`: `{"format":"cloudvault-index","version":1,"vault_id":<32 hex>,"generation":int,"history":[[int,<32 hex>], ...],"files":[{"path":str,"object":<32 hex>,"size":int,"mtime_ns":int}, ...]}`, files sorted by path.
+- `to_bytes(index: Index) -> bytes` and `from_bytes(data: bytes) -> Index`. Both check everything and raise `FormatError`: exact set of fields, no duplicate JSON fields, exact types (a bool is not an int), generation 1 to 999999999999, `vault_id` and `object` 32 lower-case hex digits, sizes and times within the limits of stage 1, `history` with at most 1000 pairs, strictly rising and all lower than the generation, no path twice, no object twice, no path that is also a folder of another path (`a` together with `a/b`). A path that is not a safe relative path gives `UnsafePathError`, with the same rules as in stage 1.
+- `write_index(index: Index, target: Path, master_key: bytes, work: Path) -> str`: writes the readable bytes to a temporary file (mode 0600) in the folder `work`, encrypts it to `target`, always removes the readable file, returns the file id of `target` as hex.
+- `read_index(source: Path, master_key: bytes, work: Path) -> tuple[Index, str]`: decrypts into a new private temporary folder in `work` (made with `tempfile.mkdtemp`), always removes it, returns the index and the file id of `source`. An index with more than 1 GiB of content is a `FormatError`, checked with `read_metadata` before decrypting.
+- `file_id(path: Path) -> str`: bytes 5 to 20 of an encrypted file as hex; `FormatError` if the file is shorter than 21 bytes, does not start with the magic and version, or is not a regular file.
+
+### Vault (`cloudvault/vault.py`)
+
+- `create_vault(folder: Path, remote: str, passphrase: str, *, params: KdfParams = KdfParams()) -> str`: returns the recovery code. The folder must not exist or be empty (`VaultStateError`); the cloud target must be empty (`VaultStateError`). Sends an index with generation 1 and no files.
+- `recover_vault(folder: Path, remote: str, recovery_code: str, passphrase: str, *, params: KdfParams = KdfParams()) -> list[str]`: for a new computer; returns warnings. Reads the newest index with the key from the recovery code first (so a code that does not belong to this cloud target gives an error and changes nothing), then writes the vault folder. For this the readable index is for a moment in a private folder (mode 0700) in the system's temporary folder.
+- For every folder given by the user (vault, destination, source), the path to it is resolved with `os.path.realpath`, so links and `..` in it mean the same as in a shell; only the last part is kept as given. A new vault folder must not itself be a link; opening an existing vault through a link works.
+- Both: the vault folder and a local cloud target must not be equal or inside each other (`ValueError`), because the key file would then be in the cloud. The folder is checked again right before the first file is written. If anything fails, exactly the files and folders they made on this computer are removed again. If `create_vault` had begun to send its index, it is deleted in the cloud too; if that fails, the error names the file to delete.
+- `open_vault(folder: Path, passphrase: str) -> Vault`: reads the key file and `config.json`. The `vault_id` in the config must match the master key, else `VaultStateError`. Missing or damaged files give `VaultStateError`, a wrong passphrase stays `KeyFileError`.
+- `Vault.list_files() -> list[IndexEntry]`, sorted by path.
+- `Vault.upload(source: Path, *, stored_as: str | None = None) -> Report`
+- `Vault.restore(destination: Path, *, path: str | None = None, overwrite: bool = False) -> Report`
+- `Report(done: list[str], skipped: list[tuple[str, str]], failed: list[tuple[str, str]])`: dataclass; stored paths in `done`, (path, reason) in the others.
+- `Vault.warnings: list[str]`: filled by the operations.
+
+Reading the newest index:
+1. Take the names in `index/` that match 12 digits + `.cvlt`. None: `VaultStateError` (never an empty vault).
+2. From the highest number down, download and read. A `FormatError`, `TamperedError` or `UnsafePathError`, or a number that differs from the generation inside, means that this index is unreadable (for example an upload that was cut off): add a warning and try the next lower one. A `RemoteError` stops everything. If none is readable, raise the error of the highest one.
+3. The `vault_id` must match, else `TamperedError`.
+4. If the generation is lower than in `state.json`, or equal with another index id: `TamperedError` ("the cloud holds an older or different version of the vault").
+5. If the generation is higher than in `state.json`, the pair of generation and index id from `state.json` must be in `history`, else `TamperedError`: the new version does not build on the one this computer knows, so uploads of this computer may be missing from it. This notices two computers that uploaded at the same moment, and a provider that hid an upload from another computer. The way out is `init --recover` into a new vault folder, and then uploading the missing files again.
+6. Otherwise write the generation and index id to `state.json` (atomically, synced); numbers in `unfinished` that are not higher than this generation are dropped.
+
+Missing files: `list_files` and `upload` compare the index with one listing of `objects/` and add a warning for every stored file whose object is not there.
+
+Upload:
+1. `stored_as`, or the last part of the absolute source path, is the stored name. A folder is walked without following links; its files get `<name>/<path inside>`. The source itself being a link, missing, or neither a file nor a folder, is a `ValueError`; a source inside the vault folder or inside a local cloud target too, and a stored name with a part that looks like a temporary file (see 2). If the cloud holds an unreadable index with a higher number than the one that was read, and it is not one of this computer's own cut-off uploads (its number together with the file id in its first 21 bytes is in `unfinished`), the upload stops with a `VaultStateError` that names the file: another computer may have made it, and going on would lose its changes. The user can delete the file if it is not needed.
+2. Skipped, each with a reason: symbolic links; everything that is neither a regular file nor a folder; names that match `.cloudvault-tmp-` + exactly 8 characters of `a-z0-9_`; the vault folder itself; the folder of a local cloud target. The last two are recognised by device and inode. Folders that cannot be read are reported as failed. Empty folders are not stored.
+3. A new path that would be a folder of a path already in the vault, or the other way round (a file became a folder since the last upload), is reported as failed with the other path in the reason, and is not sent. The others go on.
+4. Each file: encrypt into `work/`, take its file id, remember it for step 7, send it as `objects/<file id>.cvlt`, remove it from `work/`. `SourceChangedError`, `UnsafePathError`, `ValueError` and `OSError` of one file are reported as failed and the others go on. A `RemoteError` stops the upload.
+5. If at least one file was sent: list `index/` again. If the highest number is not the same as at the start: `VaultStateError` (another computer uploaded, or the listing is wrong). The `history` of the new index is that of the old one plus the old one itself. Note the new number and index id in `unfinished`, then send the new index under the highest number + 1 (a number is never used twice, so a cut-off upload never damages the old index), download it again and compare every byte, else `RemoteError`; then write `state.json`.
+6. Only then delete the objects that were replaced, and the indexes with a lower number than the new one, except the one that was read at the start. An index with a higher number is never deleted. Errors here are warnings.
+7. If the upload stops before the new index is being sent (also after Ctrl-C), the objects already sent are deleted again, as far as possible (it gives up after three failures in a row). Once sending the index has begun, nothing is deleted, because it may have arrived.
+8. Files that no longer exist on this computer stay in the vault.
+
+Restore:
+1. `path` is one file or a folder in the vault; `None` means everything. No match: `ValueError`.
+2. Each file goes to `destination/<whole stored path>`. The destination and missing folders are made with mode 0700. A folder on the way below the destination that is a symbolic link or not a folder makes that file fail, and so does the vault folder or the folder of a local cloud target. A destination inside one of these two is a `ValueError`.
+3. Without `overwrite` an existing target makes the file fail before anything is downloaded.
+4. Download into `work/`; the file id must equal the object name, else `TamperedError` (a swapped or older version); then `decrypt_file` with `expected_path`; remove the download.
+5. Every `VaultError` and `OSError` of one file is reported as failed and the others go on. After three files in a row with a `RemoteError` other than `RemoteNotFoundError` the rest is not tried and reported as failed; the report is always returned.
+6. In every folder it writes to, leftover temporary files (name as above) are removed when they are regular files and their change time (`st_ctime`) is more than a day old: a file still being written has a recent one.
+
+### Commands (`cloudvault/cli.py`, `cloudvault/__main__.py`)
+
+`python -m cloudvault [--vault FOLDER] COMMAND`
+
+- `init --remote TARGET [--recover]`: asks for the passphrase twice; with `--recover` first for the recovery code (hidden input). Without it, prints the recovery code once, with the advice to write it on paper and keep it secret.
+- `upload SOURCE [--as NAME]`
+- `list`: size, local time and path per line, then the number of files.
+- `restore (PATH | --all) --to FOLDER [--overwrite]`
+- Passphrases and recovery codes are only read with `getpass`, never from the command line or the environment.
+- `main(argv: list[str] | None = None) -> int`: 0 all good; 1 an error (`VaultError`, `OSError`, `ValueError` or `MemoryError`), or at least one file failed; 2 wrong usage; 130 Ctrl-C. SIGTERM and SIGHUP are turned into the same orderly stop as Ctrl-C while a command runs, so temporary files are removed; the exit code is 128 + signal number. Errors are one line on stderr that starts with `error: `, without a traceback. Skipped and failed files and warnings go to stderr; warnings are printed before an error too (notes on an exception, `add_note`, are printed as warnings). A signal that was ignored before (`nohup`) stays ignored. If the recovery code cannot be shown after the vault was made, the error says so, and that the vault must be made again.
+- Paths are printed with control characters and undecodable bytes escaped, so a file name cannot send commands to the terminal.
+
+### Limits
+
+- One computer at a time may upload. If two do it at the same moment, one upload can be missing from the vault. The computer that lost it refuses its next command (see `history`). A provider can cause the same on purpose; it is noticed on the computer whose upload is missing, as soon as that computer is shown the other version, but not on the other one.
+- A computer that was not used while others made more than 1000 uploads is refused too, because its version is no longer in `history`. `init --recover` into a new vault folder helps.
+- That a cloud folder and the vault folder overlap is only noticed for a plain local path, not for an rclone remote that points to a local folder (type `local` or `alias`). A vault folder inside a folder that another program synchronises sends the locked key file to that provider.
+- A new computer has no `state.json` yet, so it cannot notice that the whole vault was put back to an older state.
+- An upload that breaks off sends nothing: there is no partial progress. A large first upload over a bad line is better done folder by folder.
+- Every upload sends all given files again. There is no version history, and no command to remove a file from the vault.
+- If the newest index in the cloud is damaged after this computer has seen it, every command refuses to work, because this looks the same as an old state put back. `init --recover` into a new vault folder then opens the previous index, with a warning; uploads are refused until the damaged index file is deleted in the cloud by hand (the error names it). Files that the last upload replaced are then missing, because their older objects were deleted; all others can be restored.
+- An encrypted file needs free disk space in the vault folder while it is sent or restored.
+- After a crash or a failed clean-up, objects that no index mentions can stay in the cloud. They take space but do no harm.

@@ -1,5 +1,6 @@
 """Shared low-level file helpers for CloudVault."""
 
+import contextlib
 import errno
 import os
 import signal
@@ -18,6 +19,21 @@ _UNSUPPORTED_ERRNOS = frozenset({errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP})
 _NO_HARDLINK_ERRNOS = frozenset(
     {errno.EPERM, errno.EOPNOTSUPP, errno.ENOSYS, errno.EMLINK}
 )
+
+
+@contextlib.contextmanager
+def hold_interrupts():
+    """Block SIGINT, SIGTERM and SIGHUP for the body, restoring the old
+    mask on exit."""
+    held = signal.pthread_sigmask(signal.SIG_BLOCK, ())
+    try:
+        signal.pthread_sigmask(
+            signal.SIG_BLOCK,
+            {signal.SIGINT, signal.SIGTERM, signal.SIGHUP},
+        )
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, held)
 
 
 def open_regular(path, error):
@@ -96,13 +112,8 @@ def finish_temp_file(fd, tmp_name, target, overwrite=True, mtime_ns=None):
             except OSError as exc:
                 if exc.errno not in _NO_HARDLINK_ERRNOS:
                     raise
-                held = signal.pthread_sigmask(
-                    signal.SIG_BLOCK, {signal.SIGINT}
-                )
-                try:
+                with hold_interrupts():
                     _reserve_and_replace(tmp_name, target)
-                finally:
-                    signal.pthread_sigmask(signal.SIG_SETMASK, held)
             else:
                 try:
                     os.unlink(tmp_name)

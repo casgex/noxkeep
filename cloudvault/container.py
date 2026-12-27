@@ -16,6 +16,7 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cloudvault._files import (
     TEMP_PREFIX,
     finish_temp_file,
+    hold_interrupts,
     open_regular,
     write_all,
 )
@@ -62,26 +63,43 @@ def padded_size(size: int) -> int:
     return ((n + step - 1) // step) * step
 
 
+def max_encrypted_size(size: int) -> int:
+    """Return the largest size of an encrypted file with ``size`` bytes
+    of content."""
+    padded = padded_size(size)
+    num_chunks = (padded + _CHUNK_SIZE - 1) // _CHUNK_SIZE
+    return 97 + _METADATA_MAX + padded + 16 * num_chunks
+
+
 def _wait_for_coarse_ctime(fd: int):
     """Return ``os.fstat(fd)``, waiting out a recent whole-second ctime.
 
     On file systems with coarse (whole-second) change times, wait until
     the current ``st_ctime_ns`` is at least 2 seconds old, so a later
-    change is visible. Never waits for a time in the future, for a time
-    that is not a whole second, or for longer than 2 seconds in total.
+    change is visible. Returns without waiting if the ctime is not a
+    whole second, is at least 2 seconds old, or is more than 2 seconds
+    in the future. Otherwise sleeps ``min(2 seconds - age, 2 seconds)``
+    (so a ctime up to 2 seconds in the future waits 2 seconds), then
+    re-stats and raises ``SourceChangedError`` if ``st_ctime_ns``,
+    ``st_mtime_ns`` or ``st_size`` changed during the wait.
     """
     info = os.fstat(fd)
     ctime_ns = info.st_ctime_ns
     if ctime_ns % 1_000_000_000:
         return info
     age_ns = time.time_ns() - ctime_ns
-    if age_ns < 0 or age_ns >= 2_000_000_000:
+    if age_ns >= 2_000_000_000 or age_ns < -2_000_000_000:
         return info
-    wait_ns = 2_000_000_000 - age_ns
-    if wait_ns > 2_000_000_000:
-        wait_ns = 2_000_000_000
+    wait_ns = min(2_000_000_000 - age_ns, 2_000_000_000)
     time.sleep(wait_ns / 1_000_000_000)
-    return os.fstat(fd)
+    new_info = os.fstat(fd)
+    if (
+        new_info.st_ctime_ns != info.st_ctime_ns
+        or new_info.st_mtime_ns != info.st_mtime_ns
+        or new_info.st_size != info.st_size
+    ):
+        raise SourceChangedError("source changed while encrypting")
+    return new_info
 
 
 def encrypt_file(
@@ -107,9 +125,10 @@ def encrypt_file(
             master_key,
             _padded_metadata_bytes(stored_path, initial_size, initial_mtime_ns),
         )
-        tmp_fd, tmp_name = tempfile.mkstemp(
-            prefix=TEMP_PREFIX, dir=str(target.parent)
-        )
+        with hold_interrupts():
+            tmp_fd, tmp_name = tempfile.mkstemp(
+                prefix=TEMP_PREFIX, dir=os.path.realpath(target.parent)
+            )
         write_all(tmp_fd, header)
         total = _write_encrypted_chunks(
             fd, tmp_fd, content_key, header[:81], initial_size
@@ -181,9 +200,10 @@ def decrypt_file(
         )
         if expected_path is not None and expected_path != metadata.path:
             raise TamperedError("expected path mismatch")
-        tmp_fd, tmp_name = tempfile.mkstemp(
-            prefix=TEMP_PREFIX, dir=str(target.parent)
-        )
+        with hold_interrupts():
+            tmp_fd, tmp_name = tempfile.mkstemp(
+                prefix=TEMP_PREFIX, dir=os.path.realpath(target.parent)
+            )
         _write_decrypted_chunks(
             fd, tmp_fd, content_key, header_before, metadata.size
         )
@@ -244,6 +264,11 @@ def _validate_path(path: str) -> None:
         or len(path) > _PATH_MAX
         or "\x00" in path
         or any(part in ("", ".", "..") for part in path.split("/"))
+        or any(
+            0xD800 <= (code := ord(ch)) <= 0xDFFF
+            and not 0xDC80 <= code <= 0xDCFF
+            for ch in path
+        )
     ):
         raise UnsafePathError("unsafe stored path")
 
