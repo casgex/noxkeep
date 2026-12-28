@@ -13,13 +13,13 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-import cloudvault.accounts as accounts
-from cloudvault.accounts import GOOGLE, Renewal, SignIn
-from cloudvault.control import Control
-from cloudvault.errors import AccessEndedError, CancelledError, RemoteError
-from cloudvault.index import Index, write_index
-from cloudvault.remote import Remote
-from cloudvault.vault import Vault
+import noxkeep.accounts as accounts
+from noxkeep.accounts import GOOGLE, Renewal, SignIn
+from noxkeep.control import Control
+from noxkeep.errors import AccessEndedError, CancelledError, RemoteError
+from noxkeep.index import Index, write_index
+from noxkeep.remote import Remote
+from noxkeep.vault import Vault
 
 from tests.fake_google import CLIENT_ID, CLIENT_SECRET, FakeGoogle
 from tests.fake_microsoft import (
@@ -139,7 +139,7 @@ class SignInTests(SignInCase):
             address.startswith("https://login.microsoftonline.com/common/")
         )
         self.assertIn("scope=Files.ReadWrite+offline_access", address)
-        self.assertIn("go back to CloudVault", page)
+        self.assertIn("go back to Noxkeep", page)
         self.assertEqual(self.value("onedrive", "type"), "onedrive")
         self.assertEqual(self.value("onedrive", "drive_id"), "drive-1")
         self.assertEqual(self.value("onedrive", "drive_type"), "personal")
@@ -746,7 +746,7 @@ class RenewalTests(SignInCase):
         self.before = OTHER + self.account.format(ENDED)
         self.write_settings(self.before)
 
-    def attempt(self, target="mine:cloudvault"):
+    def attempt(self, target="mine:noxkeep"):
         """Return a new attempt."""
         return renewal(target)
 
@@ -762,7 +762,7 @@ class RenewalTests(SignInCase):
 
     def test_renew(self):
         """The vault is readable afterwards, and only the token is new."""
-        remote = Remote("mine:cloudvault")
+        remote = Remote("mine:noxkeep")
         with self.assertRaises(AccessEndedError) as caught:
             remote.names("index")
         self.assertEqual(caught.exception.account, "mine")
@@ -791,7 +791,7 @@ class RenewalTests(SignInCase):
         self.write_settings(
             self.before.replace("2026-01-01", "2999-01-01")
         )
-        remote = Remote("mine:cloudvault")
+        remote = Remote("mine:noxkeep")
         local = self.root / "file"
         local.write_bytes(b"x")
         name = "index/000000000001.cvlt"
@@ -812,18 +812,18 @@ class RenewalTests(SignInCase):
             self.before + "[box]\ntype = dropbox\n[odd]\nx = y\n"
         )
         for target, expected in (
-            ("mine:cloudvault", True),
+            ("mine:noxkeep", True),
             ("mine:", True),
-            ("box:cloudvault", False),
-            ("odd:cloudvault", False),
-            ("missing:cloudvault", False),
-            ("mine,scope=drive:cloudvault", False),
+            ("box:noxkeep", False),
+            ("odd:noxkeep", False),
+            ("missing:noxkeep", False),
+            ("mine,scope=drive:noxkeep", False),
             ("/a/folder", False),
         ):
             with self.subTest(target):
                 self.assertIs(accounts.can_renew(target), expected)
         self.write_settings("RCLONE_ENCRYPT_V0:\nabc\n")
-        self.assertIs(accounts.can_renew("mine:cloudvault"), False)
+        self.assertIs(accounts.can_renew("mine:noxkeep"), False)
 
     def test_place_directly_in_the_account(self):
         self.microsoft.vault = [
@@ -958,7 +958,7 @@ class OldAccountRenewalTests(SignInCase):
 
     def attempt(self):
         """Return a new attempt."""
-        return renewal("mine:cloudvault")
+        return renewal("mine:noxkeep")
 
     index = RenewalTests.index
 

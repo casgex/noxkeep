@@ -25,8 +25,8 @@ except ImportError as exc:
 import unittest
 from pathlib import Path
 
-from cloudvault.gui.clipboard import CopyState
-from cloudvault.gui.start import (
+from noxkeep.gui.clipboard import CopyState
+from noxkeep.gui.start import (
     CODE_INFO_TEXT,
     COPY_HINT,
     COPY_NOTES,
@@ -60,7 +60,7 @@ class StartPageTests(unittest.TestCase):
 
     def test_title_and_buttons(self):
         title = widget(self.page, QLabel, "titleLabel")
-        self.assertEqual(title.text(), "Welcome to CloudVault")
+        self.assertEqual(title.text(), "Welcome to Noxkeep")
         self.assertEqual(
             widget(self.page, QPushButton, "createButton").text(),
             "Create a new vault",
@@ -218,7 +218,7 @@ class SetupPageTests(unittest.TestCase):
         self.assertEqual(box.currentText(), "")
         self.assertEqual(
             box.lineEdit().placeholderText(),
-            "for example gdrive:cloudvault"
+            "for example gdrive:noxkeep"
         )
 
     def test_recover_title_code_field_and_hint(self):
@@ -280,7 +280,7 @@ class SetupPageTests(unittest.TestCase):
             ("gdrive", False),
             ("some/folder", False),
             ("gdrive:", True),
-            ("gdrive:cloudvault", True),
+            ("gdrive:noxkeep", True),
             ("/mnt/disk/vault", True),
         ):
             with self.subTest(target=target):
@@ -295,7 +295,7 @@ class SetupPageTests(unittest.TestCase):
 
     def test_typed_place_is_not_changed(self):
         page = self.make(False)
-        page.set_targets(["gdrive:cloudvault"])
+        page.set_targets(["gdrive:noxkeep"])
         got = []
         page.submitted.connect(lambda *a: got.append(a[0]))
         self.fill(page, target="")
@@ -305,12 +305,12 @@ class SetupPageTests(unittest.TestCase):
         page.activateWindow()
         box.setFocus()
         self.assertTrue(QTest.qWaitForWindowActive(page))
-        for typed in ("gdrive:cloud", "GDrive:CloudVault"):
+        for typed in ("gdrive:cloud", "GDrive:Noxkeep"):
             box.lineEdit().clear()
             # The box has the focus and hands the keys to its field.
             QTest.keyClicks(box, typed)
             QTest.keyClick(box, Qt.Key.Key_Return)
-        self.assertEqual(got, ["gdrive:cloud", "GDrive:CloudVault"])
+        self.assertEqual(got, ["gdrive:cloud", "GDrive:Noxkeep"])
         self.assertEqual(box.count(), 1)
 
     def test_folder_that_ends_with_a_space(self):
@@ -348,6 +348,23 @@ class SetupPageTests(unittest.TestCase):
         self.assertEqual(box.currentText(), "mine:vault")
         self.assertIn("other:vault", [box.itemText(i)
                                        for i in range(box.count())])
+
+    def test_recover_offers_the_old_place_too(self):
+        both = ["mine:noxkeep", "mine:cloudvault"]
+        for recover, places in ((True, both), (False, both[:1])):
+            with self.subTest(recover=recover):
+                page = self.make(recover)
+                box = widget(page, QComboBox, "targetBox")
+                page.set_targets(["mine:noxkeep"])
+                self.assertEqual(
+                    [box.itemText(i) for i in range(box.count())], places
+                )
+                box.clear()
+                page.use_account("mine")
+                self.assertEqual(
+                    [box.itemText(i) for i in range(box.count())], places
+                )
+                self.assertEqual(box.currentText(), "mine:noxkeep")
 
     def test_show_error_keeps_fields_and_busy_disables(self):
         page = self.make(False)

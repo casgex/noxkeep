@@ -1,4 +1,4 @@
-"""Rule tests for cloudvault Stage 2 (DESIGN2.md).
+"""Rule tests for noxkeep Stage 2 (DESIGN2.md).
 
 These cover behaviours that the other vault/CLI tests do not notice
 when they break: byte-wise index verification, Ctrl-C before the index
@@ -9,8 +9,8 @@ warning-before-error ordering and a failing stdout during ``init``.
 
 Vault tests use the fake Remote from ``tests.test_vault_safety`` (no
 rclone, fast KDF parameters).  CLI tests mock
-``cloudvault.cli.open_vault`` / ``cloudvault.cli.create_vault`` and
-drive ``cloudvault.cli.main`` through the runner from
+``noxkeep.cli.open_vault`` / ``noxkeep.cli.create_vault`` and
+drive ``noxkeep.cli.main`` through the runner from
 ``tests.test_cli``.
 """
 
@@ -26,12 +26,12 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import tests.test_cli as cli_tests
-from cloudvault.cli import main
-from cloudvault.errors import RemoteError, TamperedError, VaultStateError
-from cloudvault.index import Index, write_index
-from cloudvault.keys import load_key_file
-from cloudvault.remote import Remote
-from cloudvault.vault import Listing, Report, _write_state, recover_vault
+from noxkeep.cli import main
+from noxkeep.errors import RemoteError, TamperedError, VaultStateError
+from noxkeep.index import Index, write_index
+from noxkeep.keys import load_key_file
+from noxkeep.remote import Remote
+from noxkeep.vault import Listing, Report, _write_state, recover_vault
 
 from tests.test_vault import VaultTestCase
 from tests.test_vault_safety import install_fake_remote
@@ -214,7 +214,7 @@ class TestVaultRules(VaultTestCase):
             leftover.write_bytes(b"old")
             real_time_ns = time.time_ns
             with patch(
-                "cloudvault.vault.time.time_ns",
+                "noxkeep.vault.time.time_ns",
                 side_effect=lambda: real_time_ns()
                 + 2 * 24 * 3600 * 10**9,
             ):
@@ -287,7 +287,7 @@ class TestVaultRules(VaultTestCase):
             new_folder = self.root / "recovered-new"
             self.assertFalse(new_folder.exists())
             with patch(
-                "cloudvault.vault._write_state",
+                "noxkeep.vault._write_state",
                 side_effect=OSError("late failure"),
             ):
                 with self.assertRaises(OSError):
@@ -303,7 +303,7 @@ class TestVaultRules(VaultTestCase):
             empty_folder = self.root / "recovered-empty"
             empty_folder.mkdir()
             with patch(
-                "cloudvault.vault._write_state",
+                "noxkeep.vault._write_state",
                 side_effect=OSError("late failure"),
             ):
                 with self.assertRaises(OSError):
@@ -368,7 +368,7 @@ class TestCliRules(unittest.TestCase):
 
     def _run_list_with_vault(self, mock_vault):
         with patch(
-            "cloudvault.cli.open_vault", Mock(return_value=mock_vault)
+            "noxkeep.cli.open_vault", Mock(return_value=mock_vault)
         ):
             return cli_tests.CliTestCase.run_cli(
                 ["--vault", str(self.vault_dir), "list"],
@@ -424,7 +424,7 @@ class TestCliRules(unittest.TestCase):
             done=["src.txt"], skipped=[], failed=[]
         )
         with patch(
-            "cloudvault.cli.open_vault", Mock(return_value=mock_vault)
+            "noxkeep.cli.open_vault", Mock(return_value=mock_vault)
         ):
             code, _out, err = cli_tests.CliTestCase.run_cli(
                 [
@@ -453,13 +453,13 @@ class TestCliRules(unittest.TestCase):
         err = io.StringIO()
         with (
             patch(
-                "cloudvault.cli.create_vault", return_value="CODE-TEST"
+                "noxkeep.cli.create_vault", return_value="CODE-TEST"
             ),
             patch(
                 "getpass.getpass",
                 side_effect=[cli_tests.PASS, cli_tests.PASS],
             ),
-            patch("cloudvault.cli._open_terminal", return_value=None),
+            patch("noxkeep.cli._open_terminal", return_value=None),
             patch("sys.stdout", _FailingStdout(exc)),
             contextlib.redirect_stderr(err),
         ):

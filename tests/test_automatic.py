@@ -1,4 +1,4 @@
-"""Tests for cloudvault.automatic, using temporary folders only."""
+"""Tests for noxkeep.automatic, using temporary folders only."""
 
 import json
 import os
@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from cloudvault.automatic import (
+from noxkeep.automatic import (
     DEFAULT_INTERVAL,
     INTERVALS,
     NAME,
@@ -18,7 +18,7 @@ from cloudvault.automatic import (
     remove,
     save,
 )
-from cloudvault.errors import VaultStateError
+from noxkeep.errors import VaultStateError
 
 _DAMAGED = "the settings of the automatic uploads are damaged"
 

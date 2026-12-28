@@ -22,8 +22,8 @@ except ImportError as exc:
 import unittest
 from pathlib import Path
 
-from cloudvault.control import Progress
-from cloudvault.gui.transfer import (
+from noxkeep.control import Progress
+from noxkeep.gui.transfer import (
     ProgressPage,
     RestorePage,
     ResultPage,

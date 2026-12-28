@@ -12,13 +12,13 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
-import cloudvault.container as container_module
-import cloudvault.vault as vault_module
-from cloudvault.container import encrypt_file, encrypted_size
-from cloudvault.errors import RemoteError
-from cloudvault.index import IndexEntry
-from cloudvault.remote import Remote
-from cloudvault.vault import create_vault, open_vault, recover_vault
+import noxkeep.container as container_module
+import noxkeep.vault as vault_module
+from noxkeep.container import encrypt_file, encrypted_size
+from noxkeep.errors import RemoteError
+from noxkeep.index import IndexEntry
+from noxkeep.remote import Remote
+from noxkeep.vault import create_vault, open_vault, recover_vault
 
 import tests.test_cli as cli_tests
 from tests.test_vault import FAST_PARAMS, VaultTestCase
@@ -30,7 +30,7 @@ def file_system_of(folder):
         return container_module._file_system(handle.fileno())
 
 
-# Temporary folders are often in memory (tmpfs), where CloudVault makes
+# Temporary folders are often in memory (tmpfs), where Noxkeep makes
 # no record on purpose; the tests here treat it as a normal file system.
 TEST_FILE_SYSTEM = file_system_of(None)
 

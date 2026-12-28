@@ -21,9 +21,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from cloudvault.container import decrypt_file, encrypt_file
-from cloudvault.errors import KeyFileError, TamperedError
-from cloudvault.keys import (
+from noxkeep.container import decrypt_file, encrypt_file
+from noxkeep.errors import KeyFileError, TamperedError
+from noxkeep.keys import (
     KdfParams,
     change_passphrase,
     create_key_file,

@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from cloudvault.gui.single import Single
+from noxkeep.gui.single import Single
 
 
 class SingleTestCase(unittest.TestCase):
@@ -37,11 +37,11 @@ class SingleTestCase(unittest.TestCase):
         self.addCleanup(single.release)
         return single
 
-    def cloudvault_dir(self):
-        return self.runtime / "cloudvault"
+    def noxkeep_dir(self):
+        return self.runtime / "noxkeep"
 
     def pairs(self):
-        folder = self.cloudvault_dir()
+        folder = self.noxkeep_dir()
         if not folder.is_dir():
             return [], []
         return (
@@ -115,7 +115,7 @@ class SingleTestCase(unittest.TestCase):
     def test_init_claims_nothing(self):
         single = self.make_single(self.make_vault())
         self.assertIsNone(single.listener)
-        self.assertEqual(list(self.cloudvault_dir().iterdir()), [])
+        self.assertEqual(list(self.noxkeep_dir().iterdir()), [])
 
     def test_first_claim(self):
         first = self.make_single(self.make_vault())
@@ -125,7 +125,7 @@ class SingleTestCase(unittest.TestCase):
         self.assertTrue(lock.is_file())
         self.assertTrue(sock.is_socket())
         mode = stat.S_IMODE(
-            self.cloudvault_dir().stat().st_mode
+            self.noxkeep_dir().stat().st_mode
         )
         self.assertEqual(mode, 0o700)
 
@@ -471,24 +471,24 @@ class SingleTestCase(unittest.TestCase):
                 single.answer(self.make_show(seen))
                 self.assertEqual(seen, [])
 
-    def test_cloudvault_symlink_falls_back(self):
-        target = self.base / "real-cloudvault"
+    def test_noxkeep_symlink_falls_back(self):
+        target = self.base / "real-noxkeep"
         target.mkdir(mode=0o700)
-        (self.runtime / "cloudvault").symlink_to(
+        (self.runtime / "noxkeep").symlink_to(
             target, target_is_directory=True
         )
         single = self.make_single(self.make_vault())
         self.assertIs(single.claim(), True)
         self.assertIsNone(single.listener)
 
-    def test_cloudvault_file_falls_back(self):
-        (self.runtime / "cloudvault").write_text("")
+    def test_noxkeep_file_falls_back(self):
+        (self.runtime / "noxkeep").write_text("")
         single = self.make_single(self.make_vault())
         self.assertIs(single.claim(), True)
         self.assertIsNone(single.listener)
 
-    def test_cloudvault_with_other_permissions_falls_back(self):
-        folder = self.cloudvault_dir()
+    def test_noxkeep_with_other_permissions_falls_back(self):
+        folder = self.noxkeep_dir()
         folder.mkdir()
         for mode in (0o755, 0o751, 0o750, 0o777):
             with self.subTest(mode=oct(mode)):
@@ -498,8 +498,8 @@ class SingleTestCase(unittest.TestCase):
                 self.assertIsNone(single.listener)
         folder.chmod(0o700)
 
-    def test_existing_private_cloudvault_is_used(self):
-        folder = self.cloudvault_dir()
+    def test_existing_private_noxkeep_is_used(self):
+        folder = self.noxkeep_dir()
         folder.mkdir()
         folder.chmod(0o700)
         first = self.make_single(self.make_vault())

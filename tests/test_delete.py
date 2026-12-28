@@ -9,17 +9,17 @@ import time
 import unittest
 from unittest.mock import patch
 
-import cloudvault.remote as remote_module
-import cloudvault.vault as vault_module
-from cloudvault.control import Control
-from cloudvault.errors import (
+import noxkeep.remote as remote_module
+import noxkeep.vault as vault_module
+from noxkeep.control import Control
+from noxkeep.errors import (
     AccessEndedError,
     CancelledError,
     RemoteError,
     VaultStateError,
 )
-from cloudvault.remote import Remote
-from cloudvault.vault import open_vault, recover_vault, select
+from noxkeep.remote import Remote
+from noxkeep.vault import open_vault, recover_vault, select
 
 from tests.test_vault import VaultTestCase
 

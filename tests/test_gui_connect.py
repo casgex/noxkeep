@@ -21,8 +21,8 @@ try:
 except ImportError as exc:
     raise unittest.SkipTest("PySide6 is missing") from exc
 
-from cloudvault.gui import connect
-from cloudvault.gui.connect import API_PAGE, ID_PAGE, IDS_PAGE, ConnectPage
+from noxkeep.gui import connect
+from noxkeep.gui.connect import API_PAGE, ID_PAGE, IDS_PAGE, ConnectPage
 
 app = QApplication.instance() or QApplication([])
 
@@ -35,17 +35,17 @@ def widget(page, cls, name):
 
 
 INTRO = (
-    "You sign in to your cloud in your browser. CloudVault never "
+    "You sign in to your cloud in your browser. Noxkeep never "
     "sees your password.\n\n"
-    "rclone is the program that CloudVault uses for the transfer. "
+    "rclone is the program that Noxkeep uses for the transfer. "
     "It keeps the access in its settings on this computer. You can "
     "take the access back at any time in your Microsoft or Google "
-    "account. With Google, CloudVault may then not find your vault "
+    "account. With Google, Noxkeep may then not find your vault "
     "any more."
 )
 ONEDRIVE_LABEL = (
     "Ready after one sign-in. Microsoft asks if rclone may read and "
-    "change all files in your OneDrive. CloudVault only uses the "
+    "change all files in your OneDrive. Noxkeep only uses the "
     "folder you choose for the vault."
 )
 GOOGLE_LABEL = (
@@ -67,7 +67,7 @@ RENEW_TEXT = (
     "The sign-in to your cloud account {account} has ended. "
     "Your files in the cloud are still there.\n\n"
     "Sign in again with the same account as before. "
-    "Your browser opens for this; CloudVault never sees "
+    "Your browser opens for this; Noxkeep never sees "
     "your password.\n\n"
     "Only the access is renewed. Nothing else in the "
     "settings of rclone changes."

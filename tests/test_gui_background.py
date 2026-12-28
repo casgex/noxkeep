@@ -15,23 +15,23 @@ from unittest.mock import patch
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QComboBox, QLabel, QTreeView, QWidget
 
-import cloudvault.container as container_module
-import cloudvault.gui.background as background_module
-import cloudvault.vault as vault_module
-from cloudvault import automatic
-from cloudvault.automatic import Settings
-from cloudvault.errors import (
+import noxkeep.container as container_module
+import noxkeep.gui.background as background_module
+import noxkeep.vault as vault_module
+from noxkeep import automatic
+from noxkeep.automatic import Settings
+from noxkeep.errors import (
     AccessEndedError,
     CancelledError,
     RemoteError,
 )
-from cloudvault.gui import notify as notify_module
-from cloudvault.gui.automatic import AutomaticPage
-from cloudvault.gui.files import FilesPage
-from cloudvault.gui.start import UnlockPage
-from cloudvault.gui.transfer import ProgressPage, ResultPage
-from cloudvault.remote import Remote
-from cloudvault.vault import Vault
+from noxkeep.gui import notify as notify_module
+from noxkeep.gui.automatic import AutomaticPage
+from noxkeep.gui.files import FilesPage
+from noxkeep.gui.start import UnlockPage
+from noxkeep.gui.transfer import ProgressPage, ResultPage
+from noxkeep.remote import Remote
+from noxkeep.vault import Vault
 from tests.test_unchanged import TEST_FILE_SYSTEM
 
 

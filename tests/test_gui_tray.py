@@ -25,16 +25,16 @@ from PySide6.QtWidgets import (
     QTreeWidgetItem,
 )
 
-import cloudvault.gui.app as app_module
-import cloudvault.gui.tray as tray_module
-from cloudvault.errors import RemoteError
-from cloudvault.gui import theme
-from cloudvault.gui.app import _Others
-from cloudvault.gui.menu import add_login, login_path
-from cloudvault.gui.single import Single
-from cloudvault.gui.start import CodePage, UnlockPage
-from cloudvault.gui.transfer import ProgressPage
-from cloudvault.gui.tray import Tray
+import noxkeep.gui.app as app_module
+import noxkeep.gui.tray as tray_module
+from noxkeep.errors import RemoteError
+from noxkeep.gui import theme
+from noxkeep.gui.app import _Others
+from noxkeep.gui.menu import add_login, login_path
+from noxkeep.gui.single import Single
+from noxkeep.gui.start import CodePage, UnlockPage
+from noxkeep.gui.transfer import ProgressPage
+from noxkeep.gui.tray import Tray
 
 APP = background_tests.app_tests.APP
 
@@ -346,7 +346,7 @@ class Login(TrayTestCase):
     def test_usual_folder_needs_no_option(self):
         window = self.unlocked()
         with patch.object(
-            app_module, "_usual_folder", return_value=self.vault_dir
+            app_module, "usual_folder", return_value=self.vault_dir
         ):
             self.box(window).click()
         self.assertNotIn("--vault", login_path().read_text())
@@ -376,13 +376,13 @@ class Login(TrayTestCase):
 
 
 class Again(TrayTestCase):
-    """Starting CloudVault a second time."""
+    """Starting Noxkeep a second time."""
 
     def second(self, folder):
         """Return a process that starts the window for ``folder``."""
         code = (
             "import sys; from pathlib import Path\n"
-            "from cloudvault.gui.single import Single\n"
+            "from noxkeep.gui.single import Single\n"
             "print(Single(Path(sys.argv[1])).claim('tok', 3))"
         )
         return subprocess.Popen(
@@ -547,7 +547,7 @@ class LooksTestCase(unittest.TestCase):
                                (front, back))
 
     def test_names_keep_their_letters(self):
-        from cloudvault.gui.transfer import UploadPage
+        from noxkeep.gui.transfer import UploadPage
         from PySide6.QtGui import QFont
         from PySide6.QtWidgets import QLabel
 
@@ -560,7 +560,7 @@ class LooksTestCase(unittest.TestCase):
             )
 
     def test_no_movement_when_it_is_off(self):
-        from cloudvault.gui.neon import NeonBar, NeonButton
+        from noxkeep.gui.neon import NeonBar, NeonButton
 
         for on in (False, True):
             theme._animated = on
@@ -601,7 +601,7 @@ class LooksTestCase(unittest.TestCase):
         self.assertNotEqual(view.grab().toImage(), before)
 
     def test_button_works_with_the_keyboard(self):
-        from cloudvault.gui.neon import NeonButton
+        from noxkeep.gui.neon import NeonButton
 
         button = NeonButton("Go")
         pressed = Mock()

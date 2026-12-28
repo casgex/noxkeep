@@ -1,4 +1,4 @@
-"""Tests for cloudvault.index, using real encrypted files via the container."""
+"""Tests for noxkeep.index, using real encrypted files via the container."""
 
 import dataclasses
 import json
@@ -7,14 +7,14 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from cloudvault.container import decrypt_file, encrypt_file
-from cloudvault.errors import (
+from noxkeep.container import decrypt_file, encrypt_file
+from noxkeep.errors import (
     FormatError,
     TamperedError,
     UnsafePathError,
     VaultError,
 )
-from cloudvault.index import (
+from noxkeep.index import (
     Index,
     IndexEntry,
     file_id,

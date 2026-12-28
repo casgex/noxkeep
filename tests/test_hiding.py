@@ -23,14 +23,14 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-from cloudvault.container import (
+from noxkeep.container import (
     Metadata,
     decrypt_file,
     encrypt_file,
     read_metadata,
 )
-from cloudvault.errors import RecoveryCodeError, TamperedError
-from cloudvault.keys import (
+from noxkeep.errors import RecoveryCodeError, TamperedError
+from noxkeep.keys import (
     KdfParams,
     change_passphrase,
     create_key_file,
@@ -364,7 +364,7 @@ class TestTmpPrefixKeyFileName(KeyTestCase):
                 self.assertEqual({p.name for p in self.dir.iterdir()},
                                  set())
 
-    def test_cloudvault_key_name_allowed(self):
+    def test_noxkeep_key_name_allowed(self):
         path = self.dir / ".cloudvault-key.json"
         key = create_key_file(path, PASS, master_key=KNOWN_KEY,
                               params=FAST)
@@ -442,7 +442,7 @@ class TestCoarseTimes(ContainerTestCase):
             return types.SimpleNamespace(**fields)
 
         sleeps = []
-        with mock.patch("cloudvault.container.time.sleep",
+        with mock.patch("noxkeep.container.time.sleep",
                         side_effect=sleeps.append), \
                 mock.patch("os.fstat", side_effect=rounded_fstat):
             metadata = encrypt_file(source, target, MASTER_KEY,
@@ -472,7 +472,7 @@ class TestCoarseTimes(ContainerTestCase):
                           "change times")
         target = self.dir / "normal-enc.cvlt"
         sleeps = []
-        with mock.patch("cloudvault.container.time.sleep",
+        with mock.patch("noxkeep.container.time.sleep",
                         side_effect=sleeps.append):
             metadata = encrypt_file(source, target, MASTER_KEY,
                                     "normal.bin")

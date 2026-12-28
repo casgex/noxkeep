@@ -24,9 +24,9 @@ try:
 except ImportError as exc:
     raise unittest.SkipTest("PySide6 is missing") from exc
 
-from cloudvault._text import escape_text
-from cloudvault.gui.automatic import AutomaticPage
-from cloudvault.gui.widgets import CHANGED_FOLDER, Banner
+from noxkeep._text import escape_text
+from noxkeep.gui.automatic import AutomaticPage
+from noxkeep.gui.widgets import CHANGED_FOLDER, Banner
 
 app = QApplication.instance() or QApplication([])
 

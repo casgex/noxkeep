@@ -1,9 +1,9 @@
-"""Safety tests for cloudvault.keys.
+"""Safety tests for noxkeep.keys.
 
 Derived only from DESIGN.md, in particular the "Replacing files
 safely", "Errors" and "Keys" sections.  The implementation is not
 present in this tree; these tests use only the documented public API
-and patch ``os.*`` and ``cloudvault.keys.Argon2id`` through their
+and patch ``os.*`` and ``noxkeep.keys.Argon2id`` through their
 modules, as the implementation is documented to call them through
 modules.
 
@@ -24,8 +24,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from cloudvault.errors import KeyFileError
-from cloudvault.keys import (
+from noxkeep.errors import KeyFileError
+from noxkeep.keys import (
     KdfParams,
     change_passphrase,
     create_key_file,
@@ -109,7 +109,7 @@ _OUT_OF_RANGE_PARAMS = [
 
 class TestLoadValidationBeforeArgon2(KeysTestCase):
     def _assert_load_rejected_without_argon2(self, path):
-        with mock.patch("cloudvault.keys.Argon2id") as argon2id:
+        with mock.patch("noxkeep.keys.Argon2id") as argon2id:
             with self.assertRaises(KeyFileError):
                 load_key_file(path, PASS)
         argon2id.assert_not_called()

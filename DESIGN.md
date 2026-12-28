@@ -1,4 +1,4 @@
-# CloudVault: security design
+# Noxkeep: security design
 
 Stage 1 is keys and encrypted files. Stage 2 is the encrypted index, the transfer with rclone and the commands.
 
@@ -17,20 +17,26 @@ Not protected against:
 - Deleted files, and old versions put back in place of new ones, are not detected by the encrypted file format alone; the encrypted index of stage 2 does that, compared with the newest state this computer has seen. Two whole files that were swapped are valid files: they are only noticed when `decrypt_file` is given `expected_path`, so callers must give it whenever they know which file they asked for.
 - Changes through a memory mapping while a file is being encrypted. Databases and running virtual machines must be closed first.
 
-## Errors (`cloudvault/errors.py`)
+## The old name
 
-`VaultError(Exception)`; subclasses `KeyFileError` (wrong passphrase, damaged or unreadable key file), `RecoveryCodeError`, `FormatError` (not a CloudVault file, unknown version, broken structure), `TamperedError` (authentication failed: wrong key or changed data), `SourceChangedError` (the file changed while it was being encrypted), `UnsafePathError`. Messages never contain keys, passphrases or recovery codes. `ValueError` is used for wrong arguments. `OSError` passes through.
+Noxkeep was called CloudVault before. The old name stays for ever in what vaults are made of, because changing it would make every existing vault and recovery code useless: the labels for making keys (`cloudvault v1 …`, `cloudvault recovery …`), the `format` of the JSON files (`cloudvault-key` and others), the four bytes `CVLT`, and the prefix of temporary files. New vaults use them too, so there is only one format. `tests/test_old_name.py` opens a vault made before the change.
+
+A vault in the old usual folder is used from there, see "Layout". The form to open a vault with its recovery code offers both names of the folder in the cloud.
+
+## Errors (`noxkeep/errors.py`)
+
+`VaultError(Exception)`; subclasses `KeyFileError` (wrong passphrase, damaged or unreadable key file), `RecoveryCodeError`, `FormatError` (not a Noxkeep file, unknown version, broken structure), `TamperedError` (authentication failed: wrong key or changed data), `SourceChangedError` (the file changed while it was being encrypted), `UnsafePathError`. Messages never contain keys, passphrases or recovery codes. `ValueError` is used for wrong arguments. `OSError` passes through.
 
 An error raised because of a passphrase that cannot be encoded has neither `__cause__` nor `__context__`, since those would carry the passphrase.
 
-## Replacing files safely (`cloudvault/_files.py`)
+## Replacing files safely (`noxkeep/_files.py`)
 
 - Temporary files are made in the target folder with `tempfile.mkstemp` and the fixed prefix `.cloudvault-tmp-` (mode 0600), so the longest allowed file names work and leftovers can be recognised. A crash can leave one behind, during decryption with readable content. The folder is given to `mkstemp` as a real path (`os.path.realpath`), because `mkstemp` would otherwise remove `..` as text and could choose another folder. SIGINT, SIGTERM and SIGHUP are held back while the file is made and its name is noted. Stage 2 does not upload names that match the prefix followed by exactly 8 characters of `a-z0-9_`, reports every file it skips, and when restoring removes such files only when they are regular files that have not changed for a day. `create_key_file` refuses a file name that starts with the prefix (`ValueError`).
 - Order: write everything; set the modification time, if any (a file system that refuses this, EPERM, EINVAL, ENOSYS or EOPNOTSUPP, does not stop the restore); fsync the file; open and fsync the folder (an error here is raised while nothing has changed yet; EINVAL, ENOSYS and EOPNOTSUPP, "this file system cannot do that", are ignored); `os.replace` or `os.link`; fsync the folder again. An `OSError` of this last sync is ignored, because the change has already happened: an `OSError`, `ValueError` or `VaultError` always means that the target is as it was. After an interruption (`KeyboardInterrupt`) the target is either completely the old one or completely the new one, and temporary files are removed.
 - Without overwriting: `os.link(temporary, target)`, then remove the temporary name (an error while removing it is ignored). On file systems without hard links (EPERM, EOPNOTSUPP, ENOSYS, EMLINK) reserve the target with O_CREAT | O_EXCL, mode 0600, then `os.replace`; if that fails, remove the reserved target, but only if it is still the same file (device and inode). SIGINT, SIGTERM and SIGHUP are held back with `signal.pthread_sigmask` during these steps; in a program with several threads another thread can still receive it. A crash exactly in between leaves an empty target, and a file that another program puts there in the tiny moment between the two steps is replaced.
 - Opening a source: O_RDONLY | O_NOFOLLOW | O_NONBLOCK, then fstat. A symbolic link (ELOOP), a socket (ENXIO) or anything else that is not a regular file gives the documented error.
 
-## Keys (`cloudvault/keys.py`)
+## Keys (`noxkeep/keys.py`)
 
 - Master key: 32 bytes from `os.urandom`. It never leaves the computer unencrypted.
 - Key file: JSON, mode 0600, created with O_EXCL so that an existing one is never overwritten:
@@ -52,7 +58,7 @@ API:
 - `vault_id(master_key: bytes) -> str`
 - `to_recovery_code(master_key: bytes) -> str`, `from_recovery_code(code: str) -> bytes`
 
-## Encrypted file, version 1 (`cloudvault/container.py`)
+## Encrypted file, version 1 (`noxkeep/container.py`)
 
 All numbers are big-endian. Every encryption, also of the same file again, creates a new file id and a new file key.
 
@@ -92,7 +98,7 @@ API:
 
 ## Stage 2: index, transfer and commands
 
-### Errors added to `cloudvault/errors.py`
+### Errors added to `noxkeep/errors.py`
 
 - `RemoteError(VaultError)`: rclone is missing, failed, or did not do what it reported.
 - `RemoteNotFoundError(RemoteError)`: the requested file does not exist in the cloud.
@@ -104,7 +110,7 @@ API:
 
 ### Layout
 
-Vault folder on this computer (mode 0700, files 0600; default `~/.local/share/cloudvault`):
+Vault folder on this computer (mode 0700, files 0600; default `~/.local/share/noxkeep`, or `~/.local/share/cloudvault` if there is no vault in the first one and the `vault.key` or `config.json` in the second one has the right `format`):
 
 | Name | Content |
 |---|---|
@@ -126,7 +132,7 @@ In the cloud, below the chosen rclone target:
 
 The key file, `config.json`, `state.json`, `uploaded.json` and `automatic.json` are never sent.
 
-### Transfer (`cloudvault/remote.py`)
+### Transfer (`noxkeep/remote.py`)
 
 - `Remote(target: str)`. `target` is an rclone target such as `gdrive:backup` or a local folder. Empty, containing NUL or starting with "-" is a `ValueError`. A target that starts with `:local` is a `ValueError` that asks for the plain path. A target that starts with "/" or contains no ":" is a local folder and is made absolute with `os.path.abspath`; the attribute `local_path` is then that `Path`, otherwise `None`. The attribute `target` is the resulting string.
 - Address of a name: the target, then "/" unless the target already ends with "/" or ":", then the name.
@@ -142,18 +148,18 @@ The key file, `config.json`, `state.json`, `uploaded.json` and `automatic.json` 
 - `is_empty() -> bool`: `lsf` of the target itself gives no output or "not found", or lists nothing but the folders `index` and `objects`, and both are empty (a failed `init` can leave these behind).
 - `control`: the `Control` of the running operation, or `None`. See "Progress and Cancel".
 
-### Index (`cloudvault/index.py`)
+### Index (`noxkeep/index.py`)
 
 - `IndexEntry(path: str, object_id: str, size: int, mtime_ns: int)`: frozen dataclass.
 - `Index(vault_id: str, generation: int, files: dict[str, IndexEntry], history: tuple[tuple[int, str], ...] = (), folders: tuple[str, ...] = ())`: frozen dataclass. The keys of `files` are the paths. `folders` are the paths of folders that the user made; all others exist only because a file is in them. `history` has the generation and index id of the versions this one builds on, oldest first, at most the newest 1000.
 - `index_key(master_key: bytes) -> bytes = HKDF-SHA256(master key, salt = none, info = b"cloudvault v1 index", 32 bytes)`. The index is encrypted with the stage 1 format, but with this key in place of the master key, so an ordinary encrypted file can never be passed off as an index or the other way round. The stored path is `index`.
-- JSON, ASCII, `sort_keys=True, separators=(",", ":")`: `{"format":"cloudvault-index","version":1,"vault_id":<32 hex>,"generation":int,"history":[[int,<32 hex>], ...],"files":[{"path":str,"object":<32 hex>,"size":int,"mtime_ns":int}, ...]}`, files sorted by path. Only if there are `folders`, `version` is 2 and there is one more field `"folders":[str, ...]`, sorted and not empty. So a vault without them stays readable for a CloudVault that does not know version 2; that one takes a version 2 index for unreadable.
+- JSON, ASCII, `sort_keys=True, separators=(",", ":")`: `{"format":"cloudvault-index","version":1,"vault_id":<32 hex>,"generation":int,"history":[[int,<32 hex>], ...],"files":[{"path":str,"object":<32 hex>,"size":int,"mtime_ns":int}, ...]}`, files sorted by path. Only if there are `folders`, `version` is 2 and there is one more field `"folders":[str, ...]`, sorted and not empty. So a vault without them stays readable for a Noxkeep that does not know version 2; that one takes a version 2 index for unreadable.
 - `to_bytes(index: Index) -> bytes` and `from_bytes(data: bytes) -> Index`. Both check everything and raise `FormatError`: exact set of fields, no duplicate JSON fields, exact types (a bool is not an int), generation 1 to 999999999999, `vault_id` and `object` 32 lower-case hex digits, sizes and times within the limits of stage 1, `history` with at most 1000 pairs, strictly rising and all lower than the generation, no path twice, no object twice, no path that is also a folder of another path (`a` together with `a/b`), no folder twice, no folder that is a file or below one. A path that is not a safe relative path gives `UnsafePathError`, with the same rules as in stage 1.
 - `write_index(index: Index, target: Path, master_key: bytes, work: Path) -> str`: writes the readable bytes to a temporary file (mode 0600) in the folder `work`, encrypts it to `target`, always removes the readable file, returns the file id of `target` as hex.
 - `read_index(source: Path, master_key: bytes, work: Path) -> tuple[Index, str]`: decrypts into a new private temporary folder in `work` (made with `tempfile.mkdtemp`), always removes it, returns the index and the file id of `source`. An index with more than 1 GiB of content is a `FormatError`, checked with `read_metadata` before decrypting.
 - `file_id(path: Path) -> str`: bytes 5 to 20 of an encrypted file as hex; `FormatError` if the file is shorter than 21 bytes, does not start with the magic and version, or is not a regular file.
 
-### Vault (`cloudvault/vault.py`)
+### Vault (`noxkeep/vault.py`)
 
 - `create_vault(folder: Path, remote: str, passphrase: str, *, params: KdfParams = KdfParams(), control: Control | None = None) -> str`: returns the recovery code. The folder must not exist or be empty (`VaultStateError`); the cloud target must be empty (`VaultStateError`). Sends an index with generation 1 and no files.
 - `recover_vault(folder: Path, remote: str, recovery_code: str, passphrase: str, *, params: KdfParams = KdfParams(), control: Control | None = None) -> list[str]`: for a new computer; returns warnings. Reads the newest index with the key from the recovery code first (so a code that does not belong to this cloud target gives an error and changes nothing), then writes the vault folder. For this the readable index is for a moment in a private folder (mode 0700) in the system's temporary folder.
@@ -215,7 +221,7 @@ Restore:
 5. Every `VaultError` and `OSError` of one file is reported as failed and the others go on. After three files in a row with a `RemoteError` other than `RemoteNotFoundError` the rest is not tried and reported as failed; the report is always returned.
 6. In every folder it writes to, leftover temporary files (name as above) are removed when they are regular files and their change time (`st_ctime`) is more than a day old: a file still being written has a recent one.
 
-### Automatic uploads (`cloudvault/automatic.py`)
+### Automatic uploads (`noxkeep/automatic.py`)
 
 `Round` goes over the chosen folders once, each with `Vault.upload_part` until its report has no `more`. `Vault.another()` gives the round an object of its own for the second thread; it has the same key.
 
@@ -224,15 +230,15 @@ Restore:
 - If the cloud refuses a file but still answers, the file counts as failed and the others go on. After 10 refused files in a row, what was sent is saved, and the round goes on with the next folder. The next round tries the files that failed after all others, so that they block nothing. If the cloud does not answer, the part fails.
 - What a failed or cancelled part has sent is deleted with one call of rclone, so that nobody waits long for it.
 - Files on a file system where changes cannot be recognised (see "Leaving out unchanged files") are skipped with a reason, because they would be sent in every round.
-- Before anything is sent, and again right before the new index is sent, it counts the files of this folder that are in the vault and have changed. From 20 on, if they are a quarter of the known ones or more, or 500, it raises `ManyChangesError`. `many=True` allows it. The files are compared with `uploaded.json`; a file without a row there counts as changed only if its size or time differs from the index. New and missing files do not count. This is made for a virus that encrypts everything or a program that goes wrong. If the second look finds it, what was sent is deleted again and the vault stays as it was. It does not notice a few files, or many files changed slowly over several parts or rounds. What the user allows with "Upload anyway" counts for the next round only; after an error CloudVault asks again.
+- Before anything is sent, and again right before the new index is sent, it counts the files of this folder that are in the vault and have changed. From 20 on, if they are a quarter of the known ones or more, or 500, it raises `ManyChangesError`. `many=True` allows it. The files are compared with `uploaded.json`; a file without a row there counts as changed only if its size or time differs from the index. New and missing files do not count. This is made for a virus that encrypts everything or a program that goes wrong. If the second look finds it, what was sent is deleted again and the vault stays as it was. It does not notice a few files, or many files changed slowly over several parts or rounds. What the user allows with "Upload anyway" counts for the next round only; after an error Noxkeep asks again.
 
-Some file systems store the time of a change only in whole seconds, for example ext4 with very small inodes. Then no file gets a row in `uploaded.json`, and every round sends all files again. CloudVault does not notice this.
+Some file systems store the time of a change only in whole seconds, for example ext4 with very small inodes. Then no file gets a row in `uploaded.json`, and every round sends all files again. Noxkeep does not notice this.
 
 A folder that is missing, a link or not usable is a problem of this folder only. An error of the cloud or of the vault ends the round.
 
 In the window, `background.py` starts a round after the vault was opened, then after the chosen time; the clock also runs while the computer sleeps. If reading failed, for example without a network, the round starts all the same and fails in the same way. After an error of the cloud it tries again in 15 minutes, while another program uses the vault every minute, and after any other error at the next normal time. Any task of the user on the vault cancels a running round, waits for its end in the thread of the task, and the round starts again a minute later. If the interrupted round had saved something, the next one reads the list of files again for the window. The window sends a message to the desktop only while it is not in use or locked, once for each problem, and never with a file or folder name, because other programs can read these messages. A problem that was only shown in the window is sent when the window locks. That nothing works, or that the cloud refuses files, is said after a day with at least three such rounds.
 
-### Progress and Cancel (`cloudvault/control.py`)
+### Progress and Cancel (`noxkeep/control.py`)
 
 For a program that runs an operation in a second thread, such as a window. The commands do not use it.
 
@@ -251,9 +257,9 @@ Rules for the program that uses it:
 - Until the operation has raised or returned, rclone may run and temporary files may exist, during a restore with readable content. So the thread must not be a daemon thread, and before the program ends, also on SIGTERM, SIGHUP and SIGINT, it must call `cancel()` and wait for the thread. `hold_interrupts` protects only the thread it runs in.
 - `Progress.path`, reports, warnings and error messages contain real file names, and must not be written to a log. They are raw: they can contain control characters, characters that change the reading direction, HTML and undecodable bytes. A window must escape them and show them as plain text.
 
-### Commands (`cloudvault/cli.py`, `cloudvault/__main__.py`)
+### Commands (`noxkeep/cli.py`, `noxkeep/__main__.py`)
 
-`python -m cloudvault [--vault FOLDER] COMMAND`
+`python -m noxkeep [--vault FOLDER] COMMAND`
 
 - `init --remote TARGET [--recover]`: asks for the passphrase twice; with `--recover` first for the recovery code (if a line has fewer than 25 words, it asks for more, until an empty line; a mistake in the words is told before the passphrases are asked). The input is hidden from the first to the last question, not only during each, because pasted lines can arrive in between, and again when the program goes on after Ctrl+Z; lines left over after the code are thrown away and do not become a passphrase. Without it, prints the recovery code once, in five lines with numbers, with the advice to write it on paper and keep it secret.
 - `upload SOURCE [--as NAME] [--again]`: the last line is `N uploaded, M unchanged, S skipped, F failed`; unchanged files are not listed one by one.
@@ -265,14 +271,14 @@ Rules for the program that uses it:
 - `main(argv: list[str] | None = None) -> int`: 0 all good; 1 an error (`VaultError`, `OSError`, `ValueError` or `MemoryError`), or at least one file failed; 2 wrong usage; 130 Ctrl-C. SIGTERM and SIGHUP are turned into the same orderly stop as Ctrl-C while a command runs, so temporary files are removed; the exit code is 128 + signal number. Errors are one line on stderr that starts with `error: `, without a traceback. Skipped and failed files and warnings go to stderr; warnings are printed before an error too (notes on an exception, `add_note`, are printed as warnings). A signal that was ignored before (`nohup`) stays ignored. If the recovery code cannot be shown after the vault was made, the error says so, and that the vault must be made again.
 - Paths are printed with control characters and undecodable bytes escaped, so a file name cannot send commands to the terminal.
 
-### The window (`cloudvault/gui/`)
+### The window (`noxkeep/gui/`)
 
-Made with PySide6; the rest of CloudVault does not need it. `text.py` has the texts, `widgets.py` small widgets, `start.py`, `files.py` and `transfer.py` the screens, `task.py` the second thread, `app.py` the main window, `theme.py` and `neon.py` the look, `tray.py` the icon next to the clock, `single.py` one window for each vault. The screens only show things and send signals. Only `app.py` opens the vault, and it does one task at a time.
+Made with PySide6; the rest of Noxkeep does not need it. `text.py` has the texts, `widgets.py` small widgets, `start.py`, `files.py` and `transfer.py` the screens, `task.py` the second thread, `app.py` the main window, `theme.py` and `neon.py` the look, `tray.py` the icon next to the clock, `single.py` one window for each vault. The screens only show things and send signals. Only `app.py` opens the vault, and it does one task at a time.
 
 Secrets:
 - The passphrase is never saved. The field is emptied when it is sent, except in the form for a new vault, which keeps its fields until the vault is made, so that a mistake can be corrected.
 - Locking drops the `Vault` with the key, the list of files and all screens. A finished task forgets its result at once, because Python can keep the task itself for a long time. The window locks with the menu, when it closes, and after 10 minutes without a key press or mouse movement in it or its dialogs. The clock also runs while the computer sleeps, and it is checked before the first key press or movement after waking, or a click on the icon next to the clock, counts as use. The window never locks during a task; the 10 minutes begin again when the task ends.
-- With folders for automatic uploads, locking keeps the key in memory, because the uploads go on; the list of files and all screens are still dropped, only the chosen folders and warnings and the names of files that were left out or could not be uploaded stay, and the passphrase is needed to see them again. The unlock screen says so. Without such folders the key is dropped as before. Closing the window only hides and locks it then. "Quit CloudVault" in the menu of the icon ends the uploads and drops the key, and so does closing if there is no icon; if an upload is running, the hidden program first deletes the files of the unfinished part in the cloud, for about 10 seconds. What is left stays in the cloud, takes space and does no harm.
+- With folders for automatic uploads, locking keeps the key in memory, because the uploads go on; the list of files and all screens are still dropped, only the chosen folders and warnings and the names of files that were left out or could not be uploaded stay, and the passphrase is needed to see them again. The unlock screen says so. Without such folders the key is dropped as before. Closing the window only hides and locks it then. "Quit Noxkeep" in the menu of the icon ends the uploads and drops the key, and so does closing if there is no icon; if an upload is running, the hidden program first deletes the files of the unfinished part in the cloud, for about 10 seconds. What is left stays in the cloud, takes space and does no harm.
 - Python cannot wipe memory: after locking, copies of the key, the passphrase and names can stay in freed memory, in swap or in a hibernation image until they are overwritten. While the vault is unlocked, every program of the same user can read the key.
 - If the lock takes the result of an upload or restore off the screen, the unlock screen shows its title and numbers, without names, until the next unlock. It also tells if the last upload or restore did not start.
 - After a vault is made, the window shows its recovery code and then asks for two of the words. The text cannot be selected. Until both are right, the empty file `recovery-code-not-confirmed` is in the vault folder; if the program ends before, the next unlock shows the code again. This gives nothing away: whoever has the vault folder and the passphrase has the key anyway. Whoever can write to the folder can make the next correct unlock show the code. While the file cannot be written, the window does not lock itself on the screen with the code, and closing it says where to see the code later, or that it will not be shown again if the key file is gone.
@@ -293,11 +299,11 @@ Threads: the thread of a task is not a daemon. Closing during a task asks first,
 
 Accounts are suggested with `rclone listremotes`, which only gives their names. A place without a colon must be a full path, because rclone would silently use a folder below the current one.
 
-Connecting an account (`cloudvault/accounts.py`, OneDrive and Google Drive): rclone does the sign-in, and the password is only typed in the browser.
+Connecting an account (`noxkeep/accounts.py`, OneDrive and Google Drive): rclone does the sign-in, and the password is only typed in the browser.
 - `rclone rcd` takes the orders through a socket in a new folder with mode 0700, in `XDG_RUNTIME_DIR` (memory) or else the usual temporary folder. No token or code is in a command line, a message or a log; the output of rclone is thrown away. Variables such as `RCLONE_RC_ADDR` or `RCLONE_LOG_FILE` are not passed on, because they could let others give orders or write the token to a log.
 - This rclone has a settings file of its own in that folder. After the sign-in a second rclone adds the finished account to the real settings in one step. So a cancel, an error or a crash before that leaves the real settings as they were. The name is looked up right before, and a name that exists in any spelling is never used, because rclone would replace that account.
 - Each question of rclone is answered by its name. An unknown question ends the attempt.
-- rclone waits for the answer of the browser on `127.0.0.1:53682` and checks a random value in it. The window opens only an address that begins like this one. Microsoft sends the browser to `localhost`, which can also mean `::1`. rclone does not listen there, so CloudVault holds this address until the sign-in is over; otherwise another user of the computer could catch the code. The sign-in may take 15 minutes.
+- rclone waits for the answer of the browser on `127.0.0.1:53682` and checks a random value in it. The window opens only an address that begins like this one. Microsoft sends the browser to `localhost`, which can also mean `::1`. rclone does not listen there, so Noxkeep holds this address until the sign-in is over; otherwise another user of the computer could catch the code. The sign-in may take 15 minutes.
 - Any web page can send an answer to rclone, which ends the sign-in. So neither the page at the end nor the window repeats the text of such an answer.
 - Microsoft is asked for the files of the user, but not for files that others share with them or for SharePoint sites. rclone knows no way to ask only for its own files, as with `drive.file` at Google.
 
@@ -308,15 +314,15 @@ Connecting an account (`cloudvault/accounts.py`, OneDrive and Google Drive): rcl
 - An access that has ended: rclone then always advises `rclone config reconnect <account>:`, which `remote.py` turns into an `AccessEndedError` with that name. The message can also have text of the server, so only a possible name of an account counts, and it is quoted for the shell in the advice. An outage or a missing connection has no such advice. If the cloud refuses an access that did not run out yet, rclone gives no advice either; then the codes `authError` (Google) and `InvalidAuthenticationToken` (Microsoft) count, without a name. If the vault is directly in this account, and `can_renew` finds that it is one of OneDrive or Google Drive, the window offers to sign in again. A restore reports files one by one, so its `Report` has the error in `access_ended`. The sign-in uses temporary settings with a copy of the account but without its token. An account without a client ID of its own keeps the shared one of rclone. The new token is only taken over if one of the three newest files in the folder `index` can be downloaded with it and its beginning can be decrypted with the key of the open vault. So another account does not break this one, not even if it has a vault with the same name. After that only the token is replaced, and read back with `rclone config dump`, because rclone does not tell if it could not write its settings.
 - With an open vault, the page to sign in again locks like every other. Other tasks count as use, but a sign-in only waits for the user: if nobody used the window for 10 minutes, also while the computer slept, the sign-in is cancelled and the window locks. If the new token is just being saved, it locks right after that.
 
-Icon next to the clock: it is there while folders are uploaded automatically. Its text never has a name of a file or folder, because everybody who looks at the screen can read it. Qt asks only once whether the desktop has a place for icons, which can be too early after a login, so `tray.py` asks the desktop itself (`org.kde.StatusNotifierWatcher`) and makes the icon when the place is there. The window only hides if the icon can be seen at that moment. If the place disappears later, starting CloudVault again shows the window.
+Icon next to the clock: it is there while folders are uploaded automatically. Its text never has a name of a file or folder, because everybody who looks at the screen can read it. Qt asks only once whether the desktop has a place for icons, which can be too early after a login, so `tray.py` asks the desktop itself (`org.kde.StatusNotifierWatcher`) and makes the icon when the place is there. The window only hides if the icon can be seen at that moment. If the place disappears later, starting Noxkeep again shows the window.
 
-One window for each vault: the first program holds a lock (`flock`) and listens on a socket, both in the folder `cloudvault` with mode 0700 in `XDG_RUNTIME_DIR`. A second one asks it to show its window and ends. A window that is told to use another vault folder first gets the lock for it, and stays with its own if another window has it. Only the holder of the lock replaces the socket, so one that a crash left does no harm. The question has only the activation token of the desktop, which lets the window come to the front; showing the window does not unlock the vault. Without a private folder there can be two windows; the lock of the vault still protects the data.
+One window for each vault: the first program holds a lock (`flock`) and listens on a socket, both in the folder `noxkeep` with mode 0700 in `XDG_RUNTIME_DIR`. A second one asks it to show its window and ends. A window that is told to use another vault folder first gets the lock for it, and stays with its own if another window has it. Only the holder of the lock replaces the socket, so one that a crash left does no harm. The question has only the activation token of the desktop, which lets the window come to the front; showing the window does not unlock the vault. Without a private folder there can be two windows; the lock of the vault still protects the data.
 
-Start at login: the same kind of file as for the start menu, at `autostart/cloudvault.desktop` in the settings folder of the user, with the same rules. The box in the window is only ticked if the file starts exactly this copy with this vault. There is one file for all vaults, so the window asks before it replaces one with other settings. Nothing secret is stored: after the login, CloudVault waits for the passphrase. The file shows where the project is, and the vault folder if it is not the usual one.
+Start at login: the same kind of file as for the start menu, at `autostart/noxkeep.desktop` in the settings folder of the user, with the same rules. The box in the window is only ticked if the file starts exactly this copy with this vault. There is one file for all vaults, so the window asks before it replaces one with other settings. Nothing secret is stored: after the login, Noxkeep waits for the passphrase. The file shows where the project is, and the vault folder if it is not the usual one.
 
 The look: all shapes are drawn by the program. Titles and buttons are shown in capitals, but never with the name of a file, because "a" and "A" are different names.
 
-Start menu: `--add-to-menu` writes one file, `applications/cloudvault.desktop` in the data folder of the user. The icon stays in the project folder. `python -m` searches the current folder first, so the entry starts in the project folder, and with `-s`, which leaves out packages in `~/.local`. Paths with characters that have a meaning in such a file are refused, not escaped, because desktops read them differently. The line `X-CloudVault-Entry=true` marks the file; a file without it is neither replaced nor removed. The entry has no secrets, but it does show where the project is, and the vault folder if `--vault` was given. If a package is missing or broken, the start fails with a message on the desktop too (`notify-send`, else `kdialog` or `zenity`), because nobody sees the error output after a click.
+Start menu: `--add-to-menu` writes one file, `applications/noxkeep.desktop` in the data folder of the user. The icon stays in the project folder. `python -m` searches the current folder first, so the entry starts in the project folder, and with `-s`, which leaves out packages in `~/.local`. Paths with characters that have a meaning in such a file are refused, not escaped, because desktops read them differently. The line `X-Noxkeep-Entry=true` marks the file; a file without it is neither replaced nor removed. Adding or removing an entry also removes the one with the old name, `cloudvault.desktop`, if it has the old mark `X-CloudVault-Entry=true`. The entry has no secrets, but it does show where the project is, and the vault folder if `--vault` was given. If a package is missing or broken, the start fails with a message on the desktop too (`notify-send`, else `kdialog` or `zenity`), because nobody sees the error output after a click.
 
 ### Limits
 

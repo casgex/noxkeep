@@ -19,8 +19,8 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-from cloudvault.container import decrypt_file, encrypt_file, padded_size
-from cloudvault.errors import TamperedError
+from noxkeep.container import decrypt_file, encrypt_file, padded_size
+from noxkeep.errors import TamperedError
 
 try:  # package import:  python -m unittest tests.test_padding
     from tests.test_container import (

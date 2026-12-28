@@ -10,9 +10,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from cloudvault.container import decrypt_file, encrypt_file, read_metadata
-from cloudvault.errors import FormatError, KeyFileError
-from cloudvault.keys import KdfParams, create_key_file, load_key_file
+from noxkeep.container import decrypt_file, encrypt_file, read_metadata
+from noxkeep.errors import FormatError, KeyFileError
+from noxkeep.keys import KdfParams, create_key_file, load_key_file
 
 FAST = KdfParams(memory_kib=64, iterations=1, lanes=1)
 

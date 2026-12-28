@@ -40,9 +40,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from cloudvault.gui import theme
-from cloudvault.gui.files import FilesPage, paths_from_urls
-from cloudvault.index import IndexEntry
+from noxkeep.gui import theme
+from noxkeep.gui.files import FilesPage, paths_from_urls
+from noxkeep.index import IndexEntry
 
 app = QApplication.instance() or QApplication([])
 

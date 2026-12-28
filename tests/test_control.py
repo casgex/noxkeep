@@ -11,19 +11,19 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import cloudvault.container as container_module
-import cloudvault.control as control_module
-import cloudvault.remote as remote_module
-import cloudvault.vault as vault_module
-from cloudvault.control import Control, Progress
-from cloudvault.errors import (
+import noxkeep.container as container_module
+import noxkeep.control as control_module
+import noxkeep.remote as remote_module
+import noxkeep.vault as vault_module
+from noxkeep.control import Control, Progress
+from noxkeep.errors import (
     CancelledError,
     RemoteError,
     TamperedError,
     VaultError,
     VaultStateError,
 )
-from cloudvault.remote import Remote
+from noxkeep.remote import Remote
 
 from tests.test_vault import VaultTestCase
 from tests.test_vault_safety import install_fake_remote

@@ -1,4 +1,4 @@
-"""Tests for cloudvault.keys and cloudvault.errors.
+"""Tests for noxkeep.keys and noxkeep.errors.
 
 Derived only from the "Errors" and "Keys" sections of DESIGN.md.
 The implementation is not present in this tree; tests use only the
@@ -31,9 +31,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-import cloudvault.keys as keys_module
-from cloudvault._words import WORDS
-from cloudvault.errors import (
+import noxkeep.keys as keys_module
+from noxkeep._words import WORDS
+from noxkeep.errors import (
     FormatError,
     KeyFileError,
     RecoveryCodeError,
@@ -42,7 +42,7 @@ from cloudvault.errors import (
     UnsafePathError,
     VaultError,
 )
-from cloudvault.keys import (
+from noxkeep.keys import (
     WORD_COUNT,
     KdfParams,
     change_passphrase,
@@ -437,7 +437,7 @@ class TestFieldTampering(KeysTestCase):
 
     def test_each_field_changed_is_refused(self):
         mutations = {
-            "format": lambda o: o.__setitem__("format", "cloudvault-key-2"),
+            "format": lambda o: o.__setitem__("format", "noxkeep-key-2"),
             "version": lambda o: o.__setitem__("version", 2),
             "vault_id": lambda o: o.__setitem__("vault_id",
                                                  _flip_hex(o["vault_id"])),
@@ -724,7 +724,7 @@ class TestUnicodePassphrases(KeysTestCase):
 
 
 def old_recovery_code(key):
-    """Return a code as CloudVault made it before there were words."""
+    """Return a code as Noxkeep made it before there were words."""
     check = hashlib.sha256(b"cloudvault recovery v1" + key).digest()[:3]
     text = base64.b32encode(key + check).decode("ascii")
     return "-".join(text[i:i + 4] for i in range(0, 56, 4))

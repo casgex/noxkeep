@@ -21,10 +21,10 @@ from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
-from cloudvault._files import hold_interrupts
-from cloudvault.container import decrypt_file, encrypt_file
-from cloudvault.errors import SourceChangedError, UnsafePathError
-from cloudvault.keys import (
+from noxkeep._files import hold_interrupts
+from noxkeep.container import decrypt_file, encrypt_file
+from noxkeep.errors import SourceChangedError, UnsafePathError
+from noxkeep.keys import (
     KdfParams,
     change_passphrase,
     create_key_file,
@@ -109,7 +109,7 @@ class CoreFixesTestCase(unittest.TestCase):
 
     @contextmanager
     def interrupting_key_open(self, path):
-        """Patch cloudvault.keys.os.open to raise SIGINT on first open
+        """Patch noxkeep.keys.os.open to raise SIGINT on first open
         of *path* (right after the key file is created)."""
         triggered = []
         real_open = os.open
@@ -127,7 +127,7 @@ class CoreFixesTestCase(unittest.TestCase):
                     signal.raise_signal(signal.SIGINT)
             return fd
 
-        with patch("cloudvault.keys.os.open", interrupting_open):
+        with patch("noxkeep.keys.os.open", interrupting_open):
             yield triggered
 
     def assert_temps_in(self, recorded, expected_folder):
@@ -191,8 +191,8 @@ class CoarseTimeTestCase(CoreFixesTestCase):
                 )
             return real_result
 
-        with patch("cloudvault.container.time.sleep", fake_sleep), patch(
-            "cloudvault.container.os.fstat", fake_fstat
+        with patch("noxkeep.container.time.sleep", fake_sleep), patch(
+            "noxkeep.container.os.fstat", fake_fstat
         ):
             encrypt_file(source, target, MASTER_KEY, "source.txt")
         return source, target, sleep_calls, source_fstat_calls

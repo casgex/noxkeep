@@ -1,4 +1,4 @@
-"""Tests for cloudvault.vault, using local folders as the rclone target.
+"""Tests for noxkeep.vault, using local folders as the rclone target.
 
 The real rclone program is used, exactly as in the remote tests.
 ``RCLONE_CONFIG`` is always pointed at an empty file in the temporary
@@ -15,16 +15,16 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from cloudvault.errors import (
+from noxkeep.errors import (
     KeyFileError,
     RemoteError,
     TamperedError,
     VaultError,
     VaultStateError,
 )
-from cloudvault.keys import KdfParams
-from cloudvault.remote import Remote
-from cloudvault.vault import create_vault, open_vault, recover_vault
+from noxkeep.keys import KdfParams
+from noxkeep.remote import Remote
+from noxkeep.vault import create_vault, open_vault, recover_vault
 
 # Fast enough for tests; the production default is never used here.
 FAST_PARAMS = KdfParams(memory_kib=64, iterations=1, lanes=1)

@@ -17,11 +17,11 @@ try:
 except ImportError as exc:
     raise unittest.SkipTest("PySide6 is missing") from exc
 
-from cloudvault.gui import menu
+from noxkeep.gui import menu
 
 APP = QApplication.instance() or QApplication([])
 PROJECT = Path(__file__).resolve().parents[1]
-ICON = PROJECT / "cloudvault/gui/cloudvault.svg"
+ICON = PROJECT / "noxkeep/gui/noxkeep.svg"
 BAD_CHARS = ['"', "`", "$", "\\", "%", "=", "\n", "\t", "\x01"]
 
 
@@ -55,7 +55,7 @@ class TestMenu(unittest.TestCase):
 
     def entry_path(self):
         """Return the expected entry path in the data folder."""
-        return self.data / "applications" / "cloudvault.desktop"
+        return self.data / "applications" / "noxkeep.desktop"
 
     def write_file(self, path, data):
         """Write bytes to path, creating parent folders."""
@@ -76,7 +76,7 @@ class TestMenu(unittest.TestCase):
             ):
                 expected = (
                     self.home / ".local/share/applications"
-                    / "cloudvault.desktop"
+                    / "noxkeep.desktop"
                 )
                 self.assertEqual(expected, menu.entry_path())
 
@@ -88,7 +88,7 @@ class TestMenu(unittest.TestCase):
             ):
                 expected = (
                     self.home / ".local/share/applications"
-                    / "cloudvault.desktop"
+                    / "noxkeep.desktop"
                 )
                 self.assertEqual(expected, menu.entry_path())
 
@@ -102,7 +102,7 @@ class TestMenu(unittest.TestCase):
             ):
                 expected = (
                     self.home / ".local/share/applications"
-                    / "cloudvault.desktop"
+                    / "noxkeep.desktop"
                 )
                 self.assertEqual(expected, menu.entry_path())
 
@@ -115,12 +115,12 @@ class TestMenu(unittest.TestCase):
         self.assertEqual("[Desktop Entry]", lines[0])
         for line in [
             "Type=Application",
-            "Name=CloudVault",
+            "Name=Noxkeep",
             "Terminal=false",
-            "X-CloudVault-Entry=true",
+            "X-Noxkeep-Entry=true",
             'TryExec=/opt/cloud vault/bin/python',
             'Exec="/opt/cloud vault/bin/python" -s -m '
-            "cloudvault.gui",
+            "noxkeep.gui",
             f"Path={PROJECT}",
         ]:
             self.assertIn(line, lines)
@@ -207,10 +207,10 @@ class TestMenu(unittest.TestCase):
         )
 
     def test_add_entry_replaces_own_entry(self):
-        """An existing CloudVault entry is replaced."""
+        """An existing Noxkeep entry is replaced."""
         path = self.write_file(
             self.entry_path(),
-            "old\nX-CloudVault-Entry=true\n".encode("utf-8"),
+            "old\nX-Noxkeep-Entry=true\n".encode("utf-8"),
         )
         result = menu.add_entry()
         self.assertEqual(path, result)
@@ -220,7 +220,7 @@ class TestMenu(unittest.TestCase):
 
     def test_add_entry_refuses_foreign_file_and_keeps_it(self):
         """A foreign file raises MenuError and stays unchanged."""
-        original = b"foreign\n#X-CloudVault-Entry=true\n"
+        original = b"foreign\n#X-Noxkeep-Entry=true\n"
         path = self.write_file(self.entry_path(), original)
         with self.assertRaises(menu.MenuError):
             menu.add_entry()
@@ -255,7 +255,7 @@ class TestMenu(unittest.TestCase):
         menu.add_entry()
         folder = self.entry_path().parent
         self.assertEqual(
-            ["cloudvault.desktop"],
+            ["noxkeep.desktop"],
             sorted(p.name for p in folder.iterdir()),
         )
 
@@ -313,7 +313,7 @@ class TestLogin(unittest.TestCase):
 
     def login_path(self):
         """Return the expected login path in the config folder."""
-        return self.config / "autostart" / "cloudvault.desktop"
+        return self.config / "autostart" / "noxkeep.desktop"
 
     def write_file(self, path, data):
         """Write bytes to path, creating parent folders."""
@@ -334,7 +334,7 @@ class TestLogin(unittest.TestCase):
             ):
                 expected = (
                     self.home / ".config/autostart"
-                    / "cloudvault.desktop"
+                    / "noxkeep.desktop"
                 )
                 self.assertEqual(expected, menu.login_path())
 
@@ -346,7 +346,7 @@ class TestLogin(unittest.TestCase):
             ):
                 expected = (
                     self.home / ".config/autostart"
-                    / "cloudvault.desktop"
+                    / "noxkeep.desktop"
                 )
                 self.assertEqual(expected, menu.login_path())
 
@@ -360,7 +360,7 @@ class TestLogin(unittest.TestCase):
             ):
                 expected = (
                     self.home / ".config/autostart"
-                    / "cloudvault.desktop"
+                    / "noxkeep.desktop"
                 )
                 self.assertEqual(expected, menu.login_path())
 
@@ -381,10 +381,10 @@ class TestLogin(unittest.TestCase):
         )
 
     def test_add_login_replaces_own_entry(self):
-        """An existing CloudVault entry is replaced."""
+        """An existing Noxkeep entry is replaced."""
         path = self.write_file(
             self.login_path(),
-            "old\nX-CloudVault-Entry=true\n".encode("utf-8"),
+            "old\nX-Noxkeep-Entry=true\n".encode("utf-8"),
         )
         result = menu.add_login()
         self.assertEqual(path, result)
@@ -394,7 +394,7 @@ class TestLogin(unittest.TestCase):
 
     def test_add_login_refuses_foreign_file_and_keeps_it(self):
         """A foreign file raises MenuError and stays unchanged."""
-        original = b"foreign\n#X-CloudVault-Entry=true\n"
+        original = b"foreign\n#X-Noxkeep-Entry=true\n"
         path = self.write_file(self.login_path(), original)
         with self.assertRaises(menu.MenuError):
             menu.add_login()
@@ -415,7 +415,7 @@ class TestLogin(unittest.TestCase):
         menu.add_login()
         folder = self.login_path().parent
         self.assertEqual(
-            ["cloudvault.desktop"],
+            ["noxkeep.desktop"],
             sorted(p.name for p in folder.iterdir()),
         )
 
@@ -508,7 +508,7 @@ class CommandTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve()
-        self.entry = self.root / "data/applications/cloudvault.desktop"
+        self.entry = self.root / "data/applications/noxkeep.desktop"
         self.note = self.root / "note"
         # Nothing may reach the desktop of the person who runs the tests.
         fake = self.root / "bin" / "notify-send"
@@ -518,7 +518,7 @@ class CommandTests(unittest.TestCase):
 
     def run_window(self, *args, **env):
         return subprocess.run(
-            [sys.executable, "-B", "-m", "cloudvault.gui", *args],
+            [sys.executable, "-B", "-m", "noxkeep.gui", *args],
             cwd=PROJECT,
             env={
                 **os.environ,
@@ -628,13 +628,87 @@ class CommandTests(unittest.TestCase):
 
     def test_window_and_entry_use_the_same_name(self):
         """Otherwise the desktop shows the window without the icon."""
-        source = (PROJECT / "cloudvault/gui/app.py").read_text()
+        source = (PROJECT / "noxkeep/gui/app.py").read_text()
         self.assertIn(
             f'setDesktopFileName("{menu.entry_path().stem}")', source
         )
 
     def test_icon_can_be_drawn(self):
         self.assertFalse(QPixmap(str(ICON)).isNull())
+
+
+OLD_ENTRY = b"[Desktop Entry]\nName=CloudVault\nX-CloudVault-Entry=true\n"
+FOREIGN_ENTRY = b"[Desktop Entry]\nName=CloudVault\n"
+
+
+class OldNameTestCase(unittest.TestCase):
+    """Entries from the time when the program was called CloudVault."""
+
+    def setUp(self):
+        """Use private data and config folders."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name)
+        patcher = mock.patch.dict(
+            os.environ,
+            {"XDG_DATA_HOME": str(base), "XDG_CONFIG_HOME": str(base)},
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.kinds = (
+            (menu.entry_path(), menu.add_entry, menu.remove_entry),
+            (menu.login_path(), menu.add_login, menu.remove_login),
+        )
+
+    def old(self, path, data=OLD_ENTRY):
+        """Write an entry with the old name next to path."""
+        path.parent.mkdir(exist_ok=True)
+        old = path.with_name("cloudvault.desktop")
+        old.write_bytes(data)
+        return old
+
+    def test_adding_replaces_the_old_entry(self):
+        """Only the entry with the new name is left."""
+        for path, add, _ in self.kinds:
+            with self.subTest(path.parent.name):
+                old = self.old(path)
+                add()
+                self.assertTrue(path.exists())
+                self.assertFalse(old.exists())
+
+    def test_removing_removes_the_old_entry(self):
+        """It counts as removed, with and without a new entry."""
+        for path, add, remove in self.kinds:
+            with self.subTest(path.parent.name):
+                old = self.old(path)
+                self.assertTrue(remove())
+                self.assertFalse(old.exists())
+                add()
+                old = self.old(path)
+                self.assertTrue(remove())
+                self.assertEqual(list(path.parent.iterdir()), [])
+                self.assertFalse(remove())
+
+    def test_entry_of_another_program_stays(self):
+        """Another program with the old name keeps its entry."""
+        for path, add, remove in self.kinds:
+            with self.subTest(path.parent.name):
+                old = self.old(path, FOREIGN_ENTRY)
+                add()
+                self.assertTrue(remove())
+                self.assertFalse(remove())
+                self.assertEqual(old.read_bytes(), FOREIGN_ENTRY)
+
+    def test_old_login_counts_as_another_one(self):
+        """The window asks before it replaces the old login entry."""
+        self.old(menu.login_path(), FOREIGN_ENTRY)
+        self.assertFalse(menu.has_other_login())
+        self.old(menu.login_path())
+        self.assertTrue(menu.has_other_login())
+        self.assertFalse(menu.has_login())
+        menu.add_login()
+        self.assertFalse(menu.has_other_login())
+        self.assertTrue(menu.has_login())
 
 
 if __name__ == "__main__":

@@ -7,15 +7,15 @@ import time
 import unittest
 from unittest.mock import patch
 
-from cloudvault.container import decrypt_file
-from cloudvault.control import Control
-from cloudvault.errors import (
+from noxkeep.container import decrypt_file
+from noxkeep.control import Control
+from noxkeep.errors import (
     CancelledError,
     UnsafePathError,
     VaultStateError,
 )
-from cloudvault.index import index_key
-from cloudvault.vault import (
+from noxkeep.index import index_key
+from noxkeep.vault import (
     choose,
     create_vault,
     open_vault,
@@ -500,7 +500,7 @@ class OlderVersionTestCase(VaultTestCase):
         return json.loads(plain.read_bytes())["version"]
 
     def test_unknown_unreadable_index(self):
-        """Such as one of a CloudVault that is newer than this one."""
+        """Such as one of a Noxkeep that is newer than this one."""
         self.create()
         vault = self.open_it()
         (self.cloud_dir / "index/000000000009.cvlt").write_bytes(b"x")

@@ -12,7 +12,7 @@ try:
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication
 
-    from cloudvault.gui.clipboard import CopyState, SecretClipboard
+    from noxkeep.gui.clipboard import CopyState, SecretClipboard
 except ImportError as exc:
     raise unittest.SkipTest(f"PySide6 is missing: {exc}") from exc
 
@@ -56,7 +56,7 @@ class SecretClipboardTests(unittest.TestCase):
 
     def test_stays_for_the_whole_time(self):
         """Also while the computer sleeps, the time goes on."""
-        with patch("cloudvault.gui.clipboard._now") as now:
+        with patch("noxkeep.gui.clipboard._now") as now:
             now.return_value = 1000.0
             secret = self.make(keep_for=0.5)
             secret.copy("river candle")
@@ -69,7 +69,7 @@ class SecretClipboardTests(unittest.TestCase):
         self.assertEqual(self.states, [COPIED, GONE])
 
     def test_copying_again_starts_the_time_again(self):
-        with patch("cloudvault.gui.clipboard._now") as now:
+        with patch("noxkeep.gui.clipboard._now") as now:
             now.return_value = 1000.0
             secret = self.make(keep_for=0.5)
             secret.copy("river candle")
@@ -110,7 +110,7 @@ class SecretClipboardTests(unittest.TestCase):
 
     def test_same_words_from_another_program(self):
         """A phone can send them back; they are cleared all the same."""
-        with patch("cloudvault.gui.clipboard._now") as now:
+        with patch("noxkeep.gui.clipboard._now") as now:
             now.return_value = 1000.0
             secret = self.make(keep_for=0.5)
             secret.copy("river candle")
@@ -161,7 +161,7 @@ class SecretClipboardTests(unittest.TestCase):
         secret = self.make()
         left = QMimeData()  # As Qt has it when another window is in use.
         left.setData("text/plain", b"")
-        app = "cloudvault.gui.clipboard.QGuiApplication"
+        app = "noxkeep.gui.clipboard.QGuiApplication"
         for name, change in (
             ("empty", self.board.clear),
             ("left over", lambda: self.board.setMimeData(left)),
@@ -204,13 +204,13 @@ class SecretClipboardTests(unittest.TestCase):
                 return ""
 
         slow = Slow()
-        with patch("cloudvault.gui.clipboard._now") as now:
+        with patch("noxkeep.gui.clipboard._now") as now:
             now.return_value = 1000.0
             secret = self.make(keep_for=0.1)
             secret.copy("river candle")
             with patch.object(secret, "_is_ours", return_value=False), \
                     patch.object(self.board, "mimeData", return_value=slow), \
-                    patch("cloudvault.gui.clipboard.QGuiApplication."
+                    patch("noxkeep.gui.clipboard.QGuiApplication."
                           "clipboard", return_value=self.board):
                 QTest.qWait(200)
                 self.assertEqual(slow.asked, 1)

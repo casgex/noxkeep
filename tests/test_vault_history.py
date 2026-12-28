@@ -1,4 +1,4 @@
-"""History tests for cloudvault Stage 2 (DESIGN2.md, Vault).
+"""History tests for noxkeep Stage 2 (DESIGN2.md, Vault).
 
 These cover the index ``history`` chain between two computers: a hidden
 upload, normal alternating uploads, recovery after a hidden upload,
@@ -27,14 +27,14 @@ from unittest.mock import patch
 import tests.test_cli as cli_tests
 import tests.test_vault as vault_tests
 
-from cloudvault.errors import (
+from noxkeep.errors import (
     RemoteError,
     RemoteNotFoundError,
     TamperedError,
     VaultStateError,
 )
-from cloudvault.remote import Remote
-from cloudvault.vault import create_vault, open_vault, recover_vault
+from noxkeep.remote import Remote
+from noxkeep.vault import create_vault, open_vault, recover_vault
 
 
 # -- A small fake Remote working on the local folder --------------------
@@ -602,7 +602,7 @@ class CliNoteTestCase(unittest.TestCase):
         error = RemoteError("x")
         error.add_note("delete it")
         with patch(
-            "cloudvault.cli.create_vault", side_effect=error
+            "noxkeep.cli.create_vault", side_effect=error
         ):
             code, _out, err = cli_tests.CliTestCase.run_cli(
                 [

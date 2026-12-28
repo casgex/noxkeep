@@ -1,4 +1,4 @@
-"""Tests for cloudvault.cli, using local folders as the rclone target.
+"""Tests for noxkeep.cli, using local folders as the rclone target.
 
 The real rclone program is used.  ``RCLONE_CONFIG`` is always pointed at an
 empty file in a temporary directory, so no real cloud account is ever
@@ -28,9 +28,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from cloudvault.cli import _ask_recovery_code, _confirmed, main
-from cloudvault.errors import RecoveryCodeError
-from cloudvault.vault import open_vault
+from noxkeep.cli import _ask_recovery_code, _confirmed, main
+from noxkeep.errors import RecoveryCodeError
+from noxkeep.vault import open_vault
 
 from tests.test_keys import old_recovery_code
 
@@ -76,7 +76,7 @@ class CliTestCase(unittest.TestCase):
         """
         out, err = io.StringIO(), io.StringIO()
         with patch("getpass.getpass", side_effect=list(inputs)), \
-                patch("cloudvault.cli._open_terminal", return_value=None), \
+                patch("noxkeep.cli._open_terminal", return_value=None), \
                 contextlib.redirect_stdout(out), \
                 contextlib.redirect_stderr(err):
             code = main(list(argv))
@@ -161,7 +161,7 @@ class CliInitTest(CliTestCase):
         pid, terminal = pty.fork()
         if pid == 0:
             os.execve(sys.executable, [
-                sys.executable, "-B", "-m", "cloudvault",
+                sys.executable, "-B", "-m", "noxkeep",
                 "--vault", str(self.vault_dir), "init", "--recover",
                 "--remote", str(self.cloud_dir),
             ], env)
@@ -273,7 +273,7 @@ class CliInitTest(CliTestCase):
                 os.dup2(os.open(errors, os.O_WRONLY | os.O_CREAT), 2)
                 os.chdir(Path(__file__).resolve().parents[1])
                 os.execv(sys.executable, [
-                    sys.executable, "-B", "-m", "cloudvault",
+                    sys.executable, "-B", "-m", "noxkeep",
                     "--vault", str(self.vault_dir), "init", "--recover",
                     "--remote", str(self.cloud_dir),
                 ])

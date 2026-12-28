@@ -42,34 +42,34 @@ try:
 except ImportError as exc:
     raise unittest.SkipTest("PySide6 is missing") from exc
 
-import cloudvault.accounts as accounts
-import cloudvault.gui.app as app_module
-import cloudvault.gui.connect as connect_module
-import cloudvault.vault as vault_module
-from cloudvault.control import Control
-from cloudvault.errors import AccessEndedError, RemoteError
-from cloudvault.gui.app import MainWindow
-from cloudvault.gui.connect import ConnectPage
-from cloudvault.gui.files import FilesPage
-from cloudvault.gui.folder import FolderDialog
-from cloudvault.gui.start import (
+import noxkeep.accounts as accounts
+import noxkeep.gui.app as app_module
+import noxkeep.gui.connect as connect_module
+import noxkeep.vault as vault_module
+from noxkeep.control import Control
+from noxkeep.errors import AccessEndedError, RemoteError
+from noxkeep.gui.app import MainWindow
+from noxkeep.gui.connect import ConnectPage
+from noxkeep.gui.files import FilesPage
+from noxkeep.gui.folder import FolderDialog
+from noxkeep.gui.start import (
     CodePage,
     RevealPage,
     SetupPage,
     StartPage,
     UnlockPage,
 )
-from cloudvault.gui.task import Task, rclone_targets
-from cloudvault.gui.transfer import (
+from noxkeep.gui.task import Task, rclone_targets
+from noxkeep.gui.transfer import (
     ProgressPage,
     RestorePage,
     ResultPage,
     UploadPage,
 )
-from cloudvault.index import IndexEntry
-from cloudvault.keys import create_key_file, to_recovery_code
-from cloudvault.remote import Remote
-from cloudvault.vault import (
+from noxkeep.index import IndexEntry
+from noxkeep.keys import create_key_file, to_recovery_code
+from noxkeep.remote import Remote
+from noxkeep.vault import (
     Listing,
     create_vault,
     open_vault,
@@ -324,7 +324,7 @@ class Setup(WindowTestCase):
             "[one]\ntype = local\n[two]\ntype = local\n"
         )
         self.assertEqual(
-            rclone_targets(Control()), ["one:cloudvault", "two:cloudvault"]
+            rclone_targets(Control()), ["one:noxkeep", "two:noxkeep"]
         )
         window = self.window()
         self.press(window, "createButton")
@@ -980,7 +980,7 @@ class Connect(WindowTestCase):
         """Return a window that waits for the sign-in, and the sign-in."""
         window = self.window()
         window.show_setup(recover)
-        window.page.set_targets(["gdrive:cloudvault"])
+        window.page.set_targets(["gdrive:noxkeep"])
         self.type_in(window, "passphraseEdit", "typed before")
         self.press(window, "connectButton")
         self.assertIsInstance(window.page, ConnectPage)
@@ -1108,7 +1108,7 @@ class Connect(WindowTestCase):
         self.wait(lambda: "Signed in" in self.text(window, "waitLabel"))
         sign_in.end.set()
         page = self.wait_page(window, SetupPage)
-        self.assertEqual(page.target_box.currentText(), "onedrive2:cloudvault")
+        self.assertEqual(page.target_box.currentText(), "onedrive2:noxkeep")
         self.assertEqual(page.passphrase_edit.text(), "typed before")
         self.assertIn("onedrive2", page.note_banner.text())
         self.assertNotIn("another folder", page.note_banner.text())
@@ -1121,14 +1121,14 @@ class Connect(WindowTestCase):
         window._last_use -= 3600
         sign_in.end.set()
         page = self.wait_page(window, SetupPage)
-        self.assertEqual(page.target_box.currentText(), "onedrive2:cloudvault")
+        self.assertEqual(page.target_box.currentText(), "onedrive2:noxkeep")
         self.assertFalse(window._lock_next)
 
     def test_connect_for_a_recovery(self):
         window, sign_in = self.connecting(recover=True)
         sign_in.end.set()
         page = self.wait_page(window, SetupPage)
-        self.assertEqual(page.target_box.currentText(), "onedrive2:cloudvault")
+        self.assertEqual(page.target_box.currentText(), "onedrive2:noxkeep")
         self.assertIn("another folder", page.note_banner.text())
         page.show_error("something")
         self.assertEqual(page.note_banner.text(), "")
@@ -1157,7 +1157,7 @@ class Connect(WindowTestCase):
         """Return a window with an open vault whose access has ended."""
         window = self.unlocked()
         remote = window.vault.remote
-        patcher = patch.object(remote, "target", "gdrive:cloudvault")
+        patcher = patch.object(remote, "target", "gdrive:noxkeep")
         self.real_names = remote.names
         remote.names = Mock(side_effect=AccessEndedError(account))
         patcher.start()
@@ -1177,7 +1177,7 @@ class Connect(WindowTestCase):
         self.assertEqual(self.view(window), 1)
         sign_in = PretendSignIn.latest
         self.assertEqual(
-            sign_in.args, ("gdrive:cloudvault", window.vault.owns_index)
+            sign_in.args, ("gdrive:noxkeep", window.vault.owns_index)
         )
         self.restore_access()
         sign_in.end.set()
@@ -1311,7 +1311,7 @@ class Connect(WindowTestCase):
             "reconnect gdrive:",
             window.page.findChild(QWidget, "errorBanner").text(),
         )
-        self.can_renew.assert_called_once_with("gdrive:cloudvault")
+        self.can_renew.assert_called_once_with("gdrive:noxkeep")
 
     def test_renewal_if_rclone_names_no_account(self):
         window = self.ended(None)
@@ -1569,7 +1569,7 @@ class LockAndClose(WindowTestCase):
         threads = [
             thread
             for thread in threading.enumerate()
-            if thread.name == "cloudvault-work"
+            if thread.name == "noxkeep-work"
         ]
         self.assertEqual([thread.daemon for thread in threads], [False])
 
@@ -1828,7 +1828,7 @@ DRIVER = """
 import sys
 from pathlib import Path
 from PySide6.QtCore import QTimer
-import cloudvault.gui.app as app
+import noxkeep.gui.app as app
 real = app.MainWindow.__init__
 def init(self, *args):
     real(self, *args)
@@ -1985,7 +1985,7 @@ class Signals(WindowTestCase):
     def test_signal_while_nothing_happens(self):
         proc = subprocess.Popen(
             [
-                sys.executable, "-B", "-m", "cloudvault.gui",
+                sys.executable, "-B", "-m", "noxkeep.gui",
                 "--vault", str(self.vault_dir),
             ],
             cwd=Path(__file__).parents[1],

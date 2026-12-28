@@ -5,16 +5,16 @@ import os
 from pathlib import Path
 from unittest.mock import patch
 
-import cloudvault.vault as vault_module
-from cloudvault.control import Control
-from cloudvault.errors import (
+import noxkeep.vault as vault_module
+from noxkeep.control import Control
+from noxkeep.errors import (
     CancelledError,
     RemoteError,
     UnsafePathError,
     VaultStateError,
 )
-from cloudvault.remote import Remote
-from cloudvault.vault import create_vault, open_vault, recover_vault
+from noxkeep.remote import Remote
+from noxkeep.vault import create_vault, open_vault, recover_vault
 
 from tests.test_vault import FAST_PARAMS, VaultTestCase
 
@@ -105,7 +105,7 @@ class SeveralSources(VaultTestCase):
                 control.cancel()
 
         control = Control(callback)
-        with patch("cloudvault.control._INTERVAL", 0):
+        with patch("noxkeep.control._INTERVAL", 0):
             with self.assertRaises(CancelledError):
                 vault.upload(list(self.make_two()), control=control)
         self.assertEqual(self.cloud_snapshot(), before)

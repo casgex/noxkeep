@@ -1,4 +1,4 @@
-"""Tests for cloudvault.container.
+"""Tests for noxkeep.container.
 
 Derived only from the "Encrypted file, version 1" section of DESIGN.md
 (and the "Errors" section for the exception types).  The implementation
@@ -27,8 +27,8 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-from cloudvault.container import Metadata, decrypt_file, encrypt_file, read_metadata
-from cloudvault.errors import (
+from noxkeep.container import Metadata, decrypt_file, encrypt_file, read_metadata
+from noxkeep.errors import (
     FormatError,
     SourceChangedError,
     TamperedError,
@@ -52,7 +52,7 @@ FIXED_HEADER_LEN = 97
 
 # ---------------------------------------------------------------------------
 # Independent implementation of the format (struct / json / cryptography
-# only -- no cloudvault code is used in these two functions).
+# only -- no noxkeep code is used in these two functions).
 # ---------------------------------------------------------------------------
 
 def _hkdf(key, *, salt, info):
@@ -67,7 +67,7 @@ def _hkdf(key, *, salt, info):
 def _padded_size(size):
     """The "Hiding the size" rule from DESIGN.md, calculated locally.
 
-    ``cloudvault.container.padded_size`` is deliberately not imported:
+    ``noxkeep.container.padded_size`` is deliberately not imported:
     these helpers must stay an independent implementation of the
     format.  With ``n = max(size, 4096)``, ``e`` the position of the
     top bit of ``n`` and ``s`` the number of bits of ``e``, round
@@ -1160,7 +1160,7 @@ class TestSourceChangedDuringEncrypt(ContainerTestCase):
                     handle.write(b"X")
             return data
 
-        with mock.patch("cloudvault.container.os.read",
+        with mock.patch("noxkeep.container.os.read",
                         side_effect=read_and_mutate_once):
             with self.assertRaises(SourceChangedError):
                 encrypt_file(source, target, MASTER_KEY, "changing.bin")

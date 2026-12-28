@@ -6,16 +6,16 @@ import threading
 import unittest
 from unittest.mock import patch
 
-import cloudvault.vault as vault_module
-from cloudvault.automatic import Round
-from cloudvault.errors import (
+import noxkeep.vault as vault_module
+from noxkeep.automatic import Round
+from noxkeep.errors import (
     CancelledError,
     ManyChangesError,
     RemoteError,
     VaultBusyError,
 )
-from cloudvault.remote import Remote
-from cloudvault.vault import Vault
+from noxkeep.remote import Remote
+from noxkeep.vault import Vault
 
 import tests.test_unchanged as unchanged_tests
 from tests import test_delete

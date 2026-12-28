@@ -1,4 +1,4 @@
-"""Tests for cloudvault.remote, using local folders as the rclone target.
+"""Tests for noxkeep.remote, using local folders as the rclone target.
 
 The real rclone program is used for the normal cases.  Failure modes are
 tested with a small fake ``rclone`` shell script placed first on ``PATH``.
@@ -12,14 +12,14 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from cloudvault.errors import (
+from noxkeep.errors import (
     AccessEndedError,
     RemoteError,
     RemoteNotFoundError,
     TamperedError,
     VaultError,
 )
-from cloudvault.remote import Remote
+from noxkeep.remote import Remote
 
 
 FAKE_EXIT_SCRIPT = (
@@ -182,11 +182,11 @@ class RemoteRealTestCase(RemoteTestCase):
     """Normal cases against the real rclone and local folders."""
 
     def test_upload_and_size(self):
-        local = self.write_local("hello.txt", b"hello cloudvault")
+        local = self.write_local("hello.txt", b"hello noxkeep")
         self.remote.upload(local, "hello.txt")
 
-        self.assertEqual(self.read_remote("hello.txt"), b"hello cloudvault")
-        self.assertEqual(self.remote.size("hello.txt"), len(b"hello cloudvault"))
+        self.assertEqual(self.read_remote("hello.txt"), b"hello noxkeep")
+        self.assertEqual(self.remote.size("hello.txt"), len(b"hello noxkeep"))
 
     def test_upload_creates_subfolders(self):
         local = self.write_local("inner.txt", b"nested")

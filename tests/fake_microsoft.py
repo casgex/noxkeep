@@ -26,7 +26,7 @@ TOKEN = "made-up-access-token"
 REFRESH = "made-up-refresh-token"
 # A small vault in the cloud: the id, name and folder of each entry.
 VAULT = [
-    ("f1", "cloudvault", "root"),
+    ("f1", "noxkeep", "root"),
     ("f2", "index", "f1"),
     ("f3", "000000000001.cvlt", "f2"),
 ]

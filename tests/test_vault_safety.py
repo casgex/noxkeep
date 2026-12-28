@@ -1,9 +1,9 @@
-"""Safety tests for cloudvault.vault, using local folders as the cloud.
+"""Safety tests for noxkeep.vault, using local folders as the cloud.
 
 These tests follow DESIGN2.md, section "Stage 2" (Layout, Transfer,
 Index, Vault, Limits).  Most tests use the real rclone program, exactly
 as in ``tests/test_vault.py``.  The fault-injection test needs many
-operations, so it replaces the methods of ``cloudvault.remote.Remote``
+operations, so it replaces the methods of ``noxkeep.remote.Remote``
 by a small fake that works on the local folder with ``shutil`` and
 ``os`` instead of starting rclone each time.  The other tests patch
 ``Remote`` methods with wrappers that call the real method.
@@ -19,16 +19,16 @@ from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
-from cloudvault.errors import (
+from noxkeep.errors import (
     AccessEndedError,
     RemoteError,
     RemoteNotFoundError,
     TamperedError,
     VaultStateError,
 )
-from cloudvault.keys import KdfParams
-from cloudvault.remote import Remote
-from cloudvault.vault import create_vault, open_vault, recover_vault
+from noxkeep.keys import KdfParams
+from noxkeep.remote import Remote
+from noxkeep.vault import create_vault, open_vault, recover_vault
 
 from tests.test_vault import VaultTestCase
 

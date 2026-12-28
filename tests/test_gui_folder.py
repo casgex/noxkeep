@@ -17,7 +17,7 @@ try:
 except ImportError as exc:
     raise unittest.SkipTest("PySide6 is missing") from exc
 
-from cloudvault.gui.folder import FolderDialog
+from noxkeep.gui.folder import FolderDialog
 
 app = QApplication.instance() or QApplication([])
 

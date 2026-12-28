@@ -1,4 +1,4 @@
-"""Safety tests for cloudvault.container.
+"""Safety tests for noxkeep.container.
 
 Derived only from DESIGN.md, in particular the "Replacing files
 safely" and "Encrypted file, version 1" sections.  The implementation
@@ -25,8 +25,8 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-from cloudvault.container import Metadata, decrypt_file, encrypt_file, read_metadata
-from cloudvault.errors import (
+from noxkeep.container import Metadata, decrypt_file, encrypt_file, read_metadata
+from noxkeep.errors import (
     FormatError,
     SourceChangedError,
     TamperedError,
