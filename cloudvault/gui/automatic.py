@@ -6,7 +6,6 @@ from pathlib import Path
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
-    QComboBox,
     QFileDialog,
     QHBoxLayout,
     QHeaderView,
@@ -16,6 +15,7 @@ from PySide6.QtWidgets import (
 )
 
 from cloudvault._text import escape_text
+from cloudvault.gui.neon import NeonCheck, NeonCombo
 from cloudvault.gui.widgets import (
     CHANGED_FOLDER,
     Banner,
@@ -40,6 +40,7 @@ class AutomaticPage(QWidget):
     remove_wanted = Signal(object)
     anyway_wanted = Signal(object)
     every_chosen = Signal(int)
+    login_wanted = Signal(bool)
     now_wanted = Signal()
     details_wanted = Signal()
 
@@ -82,10 +83,10 @@ class AutomaticPage(QWidget):
         layout.addWidget(self.foldersView)
         row = QHBoxLayout()
         self.addButton = button(
-            "Add folder…", "addButton", "list-add"
+            "Add folder…", "addButton", "add"
         )
         self.removeButton = button(
-            "Remove", "removeButton", "list-remove"
+            "Remove", "removeButton", "remove"
         )
         self.anywayButton = button("Upload anyway", "anywayButton")
         self.addButton.clicked.connect(self._choose_folder)
@@ -98,7 +99,7 @@ class AutomaticPage(QWidget):
         layout.addLayout(row)
         interval_row = QHBoxLayout()
         self.everyLabel = plain_label("Upload", "everyLabel")
-        self.everyBox = QComboBox(self)
+        self.everyBox = NeonCombo(self)
         self.everyBox.setObjectName("everyBox")
         self.everyBox.setAccessibleName("Upload")
         self.everyLabel.setBuddy(self.everyBox)
@@ -109,6 +110,12 @@ class AutomaticPage(QWidget):
         interval_row.addWidget(self.everyLabel)
         interval_row.addWidget(self.everyBox)
         interval_row.addStretch(1)
+        self.loginBox = NeonCheck("Start at login", self)
+        self.loginBox.setObjectName("loginBox")
+        self.loginBox.clicked.connect(
+            lambda on: self.login_wanted.emit(on)
+        )
+        interval_row.addWidget(self.loginBox)
         layout.addLayout(interval_row)
         self.statusLabel = plain_label("", "statusLabel")
         layout.addWidget(self.statusLabel)
@@ -196,6 +203,10 @@ class AutomaticPage(QWidget):
                 finally:
                     self.everyBox.blockSignals(False)
                 return
+
+    def set_login(self, on: bool) -> None:
+        """Show whether CloudVault starts at login."""
+        self.loginBox.setChecked(on)
 
     def set_running(self, running: bool) -> None:
         """Disable "Upload now" while an upload runs."""

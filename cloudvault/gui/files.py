@@ -19,6 +19,7 @@ from PySide6.QtCore import (
     Signal,
 )
 from PySide6.QtGui import (
+    QAction,
     QColor,
     QDragEnterEvent,
     QContextMenuEvent,
@@ -28,13 +29,14 @@ from PySide6.QtGui import (
     QIcon,
     QPainter,
     QPaintEvent,
-    QPalette,
     QPen,
+    QResizeEvent,
     QStandardItem,
     QStandardItemModel,
 )
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QBoxLayout,
     QHBoxLayout,
     QHeaderView,
     QLineEdit,
@@ -50,6 +52,7 @@ from cloudvault._text import (
     format_size,
     format_time,
 )
+from cloudvault.gui import theme
 from cloudvault.gui.widgets import Banner, button, plain_label
 from cloudvault.index import IndexEntry
 from cloudvault.vault import Listing, choose
@@ -57,6 +60,7 @@ from cloudvault.vault import Listing, choose
 PATH_ROLE = Qt.ItemDataRole.UserRole
 SEARCH_ROLE = Qt.ItemDataRole.UserRole + 1
 SORT_ROLE = Qt.ItemDataRole.UserRole + 2
+_NARROW = 760
 
 
 def paths_from_urls(urls: list[QUrl]) -> list[Path]:
@@ -104,21 +108,14 @@ class FilesView(QTreeView):
         row = self.marked_row()
         if row.isEmpty():
             return
-        palette = self.palette()
-        strong = palette.color(QPalette.ColorRole.Highlight)
+        strong = QColor(theme.YELLOW)
         light = QColor(strong)
-        light.setAlpha(70)
+        light.setAlpha(60)
         painter = QPainter(self.viewport())
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setPen(QPen(strong, 2))
         painter.setBrush(light)
-        painter.drawRoundedRect(row.adjusted(1, 1, -1, -1), 4, 4)
-        if self.selectionModel().isSelected(QModelIndex(self._target)):
-            # The row has the same color already, so add a ring inside.
-            ring = palette.color(QPalette.ColorRole.HighlightedText)
-            painter.setPen(QPen(ring, 2))
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawRoundedRect(row.adjusted(4, 4, -4, -4), 3, 3)
+        painter.drawPolygon(theme.cut_shape(row.adjusted(1, 1, -1, -1), 8))
         painter.end()
 
 
@@ -164,16 +161,29 @@ class FilesPage(QWidget):
         self._search_edit.setPlaceholderText("Search")
         self._search_edit.setClearButtonEnabled(True)
         top.addWidget(self._search_edit, 1)
-        self._refresh_button = button(
-            "Refresh", "refreshButton", "view-refresh"
+        # What is not needed all the time.
+        menu = QMenu(self)
+        menu.setObjectName("vaultMenu")
+        self._folder_entry = self._entry(
+            menu, "New folder…", "folder-new", "folderEntry"
         )
-        top.addWidget(self._refresh_button)
-        self._code_button = button(
-            "Recovery code…", "codeButton", "dialog-password"
+        self._automatic_entry = self._entry(
+            menu, "Automatic uploads…", "automatic", "automaticEntry"
         )
-        top.addWidget(self._code_button)
-        self._lock_button = button("Lock", "lockButton", "object-locked")
-        top.addWidget(self._lock_button)
+        self._restore_all_entry = self._entry(
+            menu, "Restore all…", "restore", "restoreAllEntry"
+        )
+        menu.addSeparator()
+        self._refresh_entry = self._entry(
+            menu, "Refresh", "refresh", "refreshEntry"
+        )
+        self._code_entry = self._entry(
+            menu, "Recovery code…", "key", "codeEntry"
+        )
+        self._lock_entry = self._entry(menu, "Lock", "lock", "lockEntry")
+        self._menu_button = button("Menu", "menuButton", "menu")
+        self._menu_button.setMenu(menu)
+        top.addWidget(self._menu_button)
 
         self._error_banner = Banner("error", "errorBanner")
         self._warning_banner = Banner("warning", "warningBanner")
@@ -202,29 +212,19 @@ class FilesPage(QWidget):
 
         self._selection_label = plain_label("", "selectionLabel")
         self._count_label = plain_label("", "countLabel")
-        self._folder_button = button(
-            "New folder…", "folderButton", "folder-new"
-        )
-        self._folder_button.setAutoDefault(False)
-        self._delete_button = button(
-            "Delete…", "deleteButton", "edit-delete"
-        )
+        # These two are only there while something is selected.
+        self._delete_button = button("Delete…", "deleteButton", "delete")
+        self._delete_button.set_danger()
         self._delete_button.setAutoDefault(False)
         self._restore_button = button(
-            "Restore selected…", "restoreButton", "edit-download"
-        )
-        self._restore_all_button = button(
-            "Restore all…", "restoreAllButton"
+            "Restore…", "restoreButton", "restore"
         )
         self._upload_button = button(
-            "Upload…", "uploadButton", "cloud-upload"
+            "Upload…", "uploadButton", "upload"
         )
         self._upload_button.setDefault(True)
         self._automatic_label = plain_label("", "automaticLabel")
-        self._automatic_button = button(
-            "Automatic uploads…", "automaticButton", "view-refresh"
-        )
-        self._automatic_button.setAutoDefault(False)
+        self._automatic_label.hide()
 
         layout = QVBoxLayout(self)
         layout.addLayout(top)
@@ -235,19 +235,23 @@ class FilesPage(QWidget):
         )
         layout.addWidget(self._files_view, 1)
         layout.addWidget(self._empty_label, 1)
-        layout.addWidget(self._selection_label)
-        bottom = QHBoxLayout()
-        bottom.addWidget(self._count_label, 1)
-        bottom.addWidget(self._folder_button)
-        bottom.addWidget(self._delete_button)
-        bottom.addWidget(self._restore_button)
-        bottom.addWidget(self._restore_all_button)
-        bottom.addWidget(self._upload_button)
-        layout.addLayout(bottom)
-        last = QHBoxLayout()
-        last.addWidget(self._automatic_label, 1)
-        last.addWidget(self._automatic_button)
-        layout.addLayout(last)
+        texts = QVBoxLayout()
+        texts.setSpacing(2)
+        texts.addStretch(1)
+        texts.addWidget(self._selection_label)
+        texts.addWidget(self._count_label)
+        texts.addWidget(self._automatic_label)
+        texts.addStretch(1)
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        buttons.addWidget(self._delete_button)
+        buttons.addWidget(self._restore_button)
+        buttons.addWidget(self._upload_button)
+        # The texts are beside the buttons, or above them in a small window.
+        self._bottom = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        self._bottom.addLayout(texts, 1)
+        self._bottom.addLayout(buttons)
+        layout.addLayout(self._bottom)
 
         self._model = QStandardItemModel()
         self._model.setHorizontalHeaderLabels(
@@ -288,29 +292,45 @@ class FilesPage(QWidget):
 
         self._search_edit.textChanged.connect(self._on_search_changed)
         self._search_edit.returnPressed.connect(self._apply_search)
-        self._refresh_button.clicked.connect(
-            self.refresh_wanted.emit
-        )
-        self._lock_button.clicked.connect(self.lock_wanted.emit)
-        self._code_button.clicked.connect(self.code_wanted.emit)
+        for entry, action in (
+            (self._refresh_entry, self.refresh_wanted.emit),
+            (self._lock_entry, self.lock_wanted.emit),
+            (self._code_entry, self.code_wanted.emit),
+            (self._automatic_entry, self.automatic_wanted.emit),
+            (self._restore_all_entry, self._on_restore_all),
+            (
+                self._folder_entry,
+                lambda: self.folder_wanted.emit(self._selected_folder()),
+            ),
+        ):
+            entry.triggered.connect(lambda _checked, go=action: go())
         self._upload_button.clicked.connect(self.upload_wanted.emit)
-        self._automatic_button.clicked.connect(
-            self.automatic_wanted.emit
-        )
         self._warnings_button.clicked.connect(
             self.warnings_wanted.emit
         )
         self._restore_button.clicked.connect(self._on_restore_selected)
         self._delete_button.clicked.connect(self._on_delete)
-        self._folder_button.clicked.connect(
-            lambda: self.folder_wanted.emit(self._selected_folder())
-        )
-        self._restore_all_button.clicked.connect(self._on_restore_all)
         self._files_view.selectionModel().selectionChanged.connect(
             self._on_selection_changed
         )
         self._update_buttons()
         self._update_empty()
+
+    @staticmethod
+    def _entry(menu: QMenu, text: str, sign: str, name: str) -> QAction:
+        """Add an entry to ``menu`` and return it."""
+        entry = menu.addAction(theme.sign_icon(sign), text)
+        entry.setObjectName(name)
+        return entry
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        """Give the texts below the list enough room."""
+        super().resizeEvent(event)
+        self._bottom.setDirection(
+            QBoxLayout.Direction.TopToBottom
+            if self.width() < _NARROW
+            else QBoxLayout.Direction.LeftToRight
+        )
 
     def set_unknown(self) -> None:
         """Forget the files, because the shown list may be wrong."""
@@ -394,6 +414,7 @@ class FilesPage(QWidget):
     def show_automatic(self, text: str) -> None:
         """Say how the automatic uploads are going."""
         self._automatic_label.setText(text)
+        self._automatic_label.setVisible(bool(text))
 
     def reveal(self, folder: str) -> None:
         """Select ``folder`` and show it, also if a search hides it."""
@@ -471,7 +492,7 @@ class FilesPage(QWidget):
         menu.setObjectName("filesMenu")
         menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         chosen = self._files_view.selectionModel().hasSelection()
-        for text, icon, enabled, action in (
+        for text, sign, enabled, action in (
             (
                 "New folder…",
                 "folder-new",
@@ -480,18 +501,18 @@ class FilesPage(QWidget):
             ),
             (
                 "Upload here…",
-                "cloud-upload",
+                "upload",
                 True,
                 lambda: self.upload_into_wanted.emit([], folder),
             ),
             ("", "", True, None),
-            ("Restore…", "edit-download", chosen, self._on_restore_selected),
-            ("Delete…", "edit-delete", chosen, self._on_delete),
+            ("Restore…", "restore", chosen, self._on_restore_selected),
+            ("Delete…", "delete", chosen, self._on_delete),
         ):
             if action is None:
                 menu.addSeparator()
                 continue
-            entry = menu.addAction(QIcon.fromTheme(icon), text)
+            entry = menu.addAction(theme.sign_icon(sign), text)
             entry.setEnabled(enabled)
             entry.triggered.connect(lambda _checked, go=action: go())
         return menu
@@ -532,9 +553,7 @@ class FilesPage(QWidget):
             self._drop_target = folder
             self._mark(folder)
             if folder:
-                self._selection_label.setText(
-                    f'Upload to "{escape_text(folder)}"'
-                )
+                self._show_selection(f'Upload to "{escape_text(folder)}"')
             else:
                 self._update_selection_label()
 
@@ -632,21 +651,23 @@ class FilesPage(QWidget):
         """Set which buttons and inputs are enabled."""
         busy = self._busy
         self._search_edit.setEnabled(not busy)
-        self._refresh_button.setEnabled(not busy)
-        self._code_button.setEnabled(not busy)
-        self._lock_button.setEnabled(not busy)
-        self._upload_button.setEnabled(not busy)
-        self._folder_button.setEnabled(not busy)
-        self._automatic_button.setEnabled(not busy)
-        self._restore_button.setEnabled(
-            not busy and self._files_view.selectionModel().hasSelection()
-        )
-        self._delete_button.setEnabled(
-            not busy and self._files_view.selectionModel().hasSelection()
-        )
-        self._restore_all_button.setEnabled(
+        self._menu_button.setEnabled(not busy)
+        for entry in (
+            self._refresh_entry,
+            self._code_entry,
+            self._lock_entry,
+            self._folder_entry,
+            self._automatic_entry,
+        ):
+            entry.setEnabled(not busy)
+        self._restore_all_entry.setEnabled(
             not busy and bool(self._entries or self._folders)
         )
+        self._upload_button.setEnabled(not busy)
+        chosen = self._files_view.selectionModel().hasSelection()
+        for choice in (self._restore_button, self._delete_button):
+            choice.setEnabled(not busy and chosen)
+            choice.setVisible(chosen)
         self._warnings_button.setEnabled(
             not busy and len(self._warnings) > 5
         )
@@ -658,21 +679,27 @@ class FilesPage(QWidget):
         self._update_selection_label()
         self._update_buttons()
 
+    def _show_selection(self, text: str) -> None:
+        """Show ``text`` instead of the number of files, or that again."""
+        self._selection_label.setText(text)
+        self._selection_label.setVisible(bool(text))
+        self._count_label.setVisible(not text)
+
     def _update_selection_label(self) -> None:
         """Show how many files and bytes the selection really covers."""
         paths = self._effective_paths()
         totals = [self._totals[path] for path in paths]
         if not totals:
-            self._selection_label.setText("")
+            self._show_selection("")
             return
         if not any(files for files, _size in totals):
             chosen = choose(Listing([], self._folders), paths)
             number = len(chosen.empty_folders())
-            self._selection_label.setText(
+            self._show_selection(
                 f"Selected: {count(number, 'empty folder', 'empty folders')}"
             )
             return
-        self._selection_label.setText(
+        self._show_selection(
             f"Selected: {count(sum(t[0] for t in totals), 'file', 'files')}"
             f", {format_size(sum(t[1] for t in totals))}"
         )
@@ -732,8 +759,8 @@ class FilesPage(QWidget):
         model.setHorizontalHeaderLabels(["Name", "Size", "Changed"])
         self._paths = []
         self._totals = {}
-        folder_icon = QIcon.fromTheme("folder")
-        file_icon = QIcon.fromTheme("text-x-generic")
+        folder_icon = theme.sign_icon("folder", theme.YELLOW)
+        file_icon = theme.sign_icon("file")
         folders: dict[str, list[QStandardItem]] = {}
 
         def folder_item(parts: list[str], files: int, size: int):

@@ -13,11 +13,11 @@ try:
         QUrl,
     )
     from PySide6.QtGui import (
+        QAction,
         QContextMenuEvent,
         QDragLeaveEvent,
         QDragMoveEvent,
         QDropEvent,
-        QPalette,
     )
     from PySide6.QtWidgets import (
         QApplication,
@@ -40,6 +40,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from cloudvault.gui import theme
 from cloudvault.gui.files import FilesPage, paths_from_urls
 from cloudvault.index import IndexEntry
 
@@ -98,6 +99,20 @@ class FilesPageTests(unittest.TestCase):
             entry("apple/x.txt", 7),
         ]
 
+    def test_buttons_for_a_selection(self):
+        self.page.set_files(self.sample())
+        buttons = [
+            widget(self.page, QPushButton, name)
+            for name in ("deleteButton", "restoreButton")
+        ]
+        self.assertTrue(all(b.isHidden() for b in buttons))
+        self.view.selectAll()
+        self.assertFalse(any(b.isHidden() for b in buttons))
+        self.assertTrue(widget(self.page, QLabel, "countLabel").isHidden())
+        self.view.clearSelection()
+        self.assertTrue(all(b.isHidden() for b in buttons))
+        self.assertFalse(widget(self.page, QLabel, "countLabel").isHidden())
+
     def test_empty_vault(self):
         self.page.set_files([])
         self.assertFalse(widget(self.page, QLabel, "emptyLabel").isHidden())
@@ -111,7 +126,7 @@ class FilesPageTests(unittest.TestCase):
             "0 files, 0 B",
         )
         self.assertFalse(
-            widget(self.page, QPushButton, "restoreAllButton").isEnabled()
+            widget(self.page, QAction, "restoreAllEntry").isEnabled()
         )
         self.assertFalse(
             widget(self.page, QPushButton, "restoreButton").isEnabled()
@@ -128,7 +143,7 @@ class FilesPageTests(unittest.TestCase):
         self.assertEqual(label.text(), unread)
         self.assertEqual(widget(self.page, QLabel, "countLabel").text(), "")
         self.assertFalse(
-            widget(self.page, QPushButton, "restoreAllButton").isEnabled()
+            widget(self.page, QAction, "restoreAllEntry").isEnabled()
         )
         self.page.set_files([])
         self.assertIn("empty", label.text())
@@ -239,11 +254,11 @@ class FilesPageTests(unittest.TestCase):
     def test_restore_all_sends_none(self):
         self.page.set_files(self.sample())
         self.assertTrue(
-            widget(self.page, QPushButton, "restoreAllButton").isEnabled()
+            widget(self.page, QAction, "restoreAllEntry").isEnabled()
         )
         got = []
         self.page.restore_wanted.connect(lambda *a: got.append(a))
-        widget(self.page, QPushButton, "restoreAllButton").click()
+        widget(self.page, QAction, "restoreAllEntry").trigger()
         self.assertEqual(got, [(None,)])
 
     def test_selection_label_for_file_and_folder(self):
@@ -325,13 +340,13 @@ class FilesPageTests(unittest.TestCase):
             widget(self.page, QLineEdit, "searchEdit").isEnabled()
         )
         self.assertFalse(
-            widget(self.page, QPushButton, "refreshButton").isEnabled()
+            widget(self.page, QAction, "refreshEntry").isEnabled()
         )
         self.assertFalse(
             widget(self.page, QPushButton, "uploadButton").isEnabled()
         )
         self.assertFalse(
-            widget(self.page, QPushButton, "codeButton").isEnabled()
+            widget(self.page, QAction, "codeEntry").isEnabled()
         )
         self.page.set_busy(False)
         self.assertTrue(
@@ -514,7 +529,7 @@ class FilesPageTests(unittest.TestCase):
         self.page.set_files([], ["photos"])
         self.assertTrue(widget(self.page, QLabel, "emptyLabel").isHidden())
         self.assertTrue(widget(
-            self.page, QPushButton, "restoreAllButton").isEnabled())
+            self.page, QAction, "restoreAllEntry").isEnabled())
         self.page.set_unknown()
         self.assertFalse(widget(
             self.page, QLabel, "emptyLabel").isHidden())
@@ -527,9 +542,9 @@ class FilesPageTests(unittest.TestCase):
             self.view.clearSelection()
             if path:
                 self.view.setCurrentIndex(indices[path])
-            widget(self.page, QPushButton, "folderButton").click()
+            widget(self.page, QAction, "folderEntry").trigger()
         self.view.selectAll()
-        widget(self.page, QPushButton, "folderButton").click()
+        widget(self.page, QAction, "folderEntry").trigger()
         self.assertEqual(got, ["docs/new", "docs", "", "", ""])
 
     def test_menu_of_a_folder(self):
@@ -706,13 +721,12 @@ class FilesPageTests(unittest.TestCase):
         self.drop(indices["photos"], QDragMoveEvent)
         row = self.view.marked_row().toRect()
         picture = self.view.viewport().grab().toImage()
-        ring = self.view.palette().color(QPalette.ColorRole.HighlightedText)
-        # Not on the text: the ring crosses the empty end of the row.
+        # Not on the text: the frame crosses the empty end of the row.
         colors = {
             picture.pixelColor(row.right() - 20, y).name()
             for y in range(row.top(), row.bottom() + 1)
         }
-        self.assertIn(ring.name(), colors)
+        self.assertIn(theme.YELLOW, colors)
         (row,) = self.view.selectionModel().selectedRows()
         self.assertEqual(row, indices["photos"])
 

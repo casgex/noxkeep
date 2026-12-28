@@ -9,7 +9,7 @@ CloudVault has a window and a few terminal commands, and runs on Linux only for 
 > [!WARNING]
 > CloudVault is at an early stage and has had no independent security review. Do not use it as the only copy of real files.
 
-![The CloudVault window with a list of folders and files, and buttons to upload, restore and delete.](docs/window.png)
+![The CloudVault window with a list of folders and files, a menu, and buttons to upload, restore and delete.](docs/window.png)
 
 [What it does](#what-it-does) · [What it protects](#what-it-protects-and-what-it-does-not) · [Set up](#set-up-cloudvault) · [Everyday use](#everyday-use) · [Update](#update) · [Help](#help) · [Contributing](#contributing) · [License](#license)
 
@@ -17,7 +17,7 @@ CloudVault has a window and a few terminal commands, and runs on Linux only for 
 
 - Encrypts the contents, names and folders of your files before they leave your computer.
 - Leaves out files that have not changed since the last upload, when it can be sure.
-- Uploads the folders you choose by itself while its window is open.
+- Uploads the folders you choose by itself, also after you close its window.
 - Restores single files, folders or everything.
 - Warns when files are missing in the cloud, and refuses changed or swapped files when you restore them.
 - Connects Google Drive and OneDrive from the window. The transfer is done by [rclone](https://rclone.org/).
@@ -65,7 +65,7 @@ Do you have a vault already? Do steps 1 to 3, then [open it with the recovery co
 | Sets up rclone for Google Drive and OneDrive. | Sign in to your cloud in the browser, and agree there. |
 | Shows you each step of making a Google ID. | Make that ID at Google. Only for Google Drive, and only once. |
 | Makes the recovery code. | Choose a passphrase, write the recovery code on paper, and keep both safe. **Nobody can reset them.** |
-| Finds out which files are new or changed, and can upload chosen folders by itself. | Choose these folders, and keep the window open. |
+| Finds out which files are new or changed, and can upload chosen folders by itself. | Choose these folders, and type your passphrase after each start. |
 | Checks every file when it restores it. | Keep your own files too. The vault must not be the only copy. |
 
 CloudVault never sees the password of your cloud account.
@@ -134,7 +134,7 @@ Without the start menu, this command opens the window:
 ### Step 6: Check that it works
 
 1. Drag a small file into the window and press **Upload**, then **Done**. The file is now in the list.
-2. Select it, press **Restore selected…**, choose an empty folder and press **Restore**.
+2. Select it, press **Restore…**, choose an empty folder and press **Restore**.
 3. Open the restored file. If it looks right, your vault works.
 
 On the website of your cloud, you see a folder `cloudvault` with two folders in it, `index` and `objects`. Their files have names like `5997bace….cvlt`, so nobody can read them there. Do not rename, move or delete anything in that folder.
@@ -153,9 +153,9 @@ On the website of your cloud, you see a folder `cloudvault` with two folders in 
 ## Everyday use
 
 - **Upload:** drag files or folders into the window. To put them into a folder of the vault, drop them on it. Close databases and virtual machines first.
-- **Automatic uploads:** press **Automatic uploads…** and add folders. New and changed files are uploaded after you unlock the vault and then every hour, as long as the window is open. [Details](docs/usage.md#automatic-uploads)
-- **Restore:** select files or folders and press **Restore selected…**, or press **Restore all…**
-- **New folder:** right-click in the list, or press **New folder…**
+- **Automatic uploads:** choose **Automatic uploads…** in the menu and add folders. New and changed files are uploaded after you unlock the vault and then every hour. Closing the window does not stop this: CloudVault stays next to the clock until you choose **Quit CloudVault** there. [Details](docs/usage.md#automatic-uploads)
+- **Restore:** select files or folders and press **Restore…**, or choose **Restore all…** in the menu.
+- **New folder:** right-click in the list, or choose **New folder…** in the menu.
 - **Delete:** select files or folders and press **Delete…** The files on your computer stay.
 - **Google Drive:** upload or restore something every few months. Google deletes an ID that was not used for 6 months, and CloudVault then cannot find your vault. [Details](docs/usage.md#google-drive)
 - **Sign in again:** if the access to your cloud has ended, the window offers it.
@@ -175,7 +175,7 @@ The [user guide](docs/usage.md) has all commands and the details.
 
 ## Update
 
-1. Close the window.
+1. Close the window. If CloudVault is next to the clock, choose **Quit CloudVault** there.
 2. In the `cloudvault` folder, run:
 
    ```sh

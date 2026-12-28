@@ -4,20 +4,20 @@ Every text goes through ``escape_text`` and is shown as plain text, so a
 file name can neither look like formatting nor change the direction.
 """
 
-from PySide6.QtCore import QSize, Qt
-from PySide6.QtGui import QIcon, QPainter
+from PySide6.QtCore import QRectF, QSize, Qt
+from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
-    QPushButton,
     QSizePolicy,
-    QStyle,
     QVBoxLayout,
     QWidget,
 )
 
 from cloudvault._text import escape_text
+from cloudvault.gui import theme
+from cloudvault.gui.neon import NeonButton
 
 
 def _wrappable(text: str) -> str:
@@ -84,22 +84,42 @@ def plain_label(text: str = "", name: str = "") -> QLabel:
     return label
 
 
-def title_label(text: str) -> QLabel:
-    """Return the title of a screen."""
-    label = plain_label(text, "titleLabel")
-    font = label.font()
-    font.setPointSizeF(font.pointSizeF() * 1.5)
-    font.setBold(True)
-    label.setFont(font)
+class _Title(_PlainLabel):
+    """A title with a yellow bar in front."""
+
+    def paintEvent(self, event) -> None:
+        """Draw the bar, then the text."""
+        painter = QPainter(self)
+        painter.fillRect(
+            QRectF(0, 4, 4, self.height() - 8), QColor(theme.YELLOW)
+        )
+        painter.end()
+        super().paintEvent(event)
+
+
+def title_label(text: str, *, capitals: bool = True) -> QLabel:
+    """Return the title of a screen.
+
+    One with the name of a file is not for ``capitals``.
+    """
+    label = _Title()
+    label.setTextFormat(Qt.TextFormat.PlainText)
+    label.setWordWrap(True)
+    label.setText(text)
+    label.setObjectName("titleLabel")
+    label.setContentsMargins(14, 2, 0, 2)
+    label.setFont(
+        theme.display_font(
+            label.font().pointSizeF() * 1.5, capitals=capitals
+        )
+    )
     return label
 
 
-def button(text: str, name: str, icon: str = "") -> QPushButton:
-    """Return a button; ``icon`` is a name from the icon theme."""
-    result = QPushButton(text)
+def button(text: str, name: str, sign: str = "") -> NeonButton:
+    """Return a button; ``sign`` is a name in ``theme``."""
+    result = NeonButton(text, sign)
     result.setObjectName(name)
-    if icon:
-        result.setIcon(QIcon.fromTheme(icon))
     return result
 
 
@@ -173,31 +193,43 @@ class ElidedLabel(QLabel):
 
 
 class Banner(QFrame):
-    """A framed message with an icon; hidden while it has no text."""
+    """A framed message with a sign; hidden while it has no text."""
 
-    _ICONS = {
-        "error": QStyle.StandardPixmap.SP_MessageBoxCritical,
-        "warning": QStyle.StandardPixmap.SP_MessageBoxWarning,
-        "info": QStyle.StandardPixmap.SP_MessageBoxInformation,
+    _COLORS = {
+        "error": theme.RED,
+        "warning": theme.YELLOW,
+        "info": theme.CYAN,
     }
 
     def __init__(self, kind: str, name: str) -> None:
         """Create a hidden banner: "error", "warning" or "info"."""
         super().__init__()
         self.setObjectName(name)
-        self.setFrameShape(QFrame.Shape.StyledPanel)
+        self._color = self._COLORS[kind]
         icon = QLabel()
-        size = self.style().pixelMetric(
-            QStyle.PixelMetric.PM_SmallIconSize
-        )
-        icon.setPixmap(
-            self.style().standardIcon(self._ICONS[kind]).pixmap(size, size)
-        )
+        icon.setPixmap(theme.sign_icon(kind, self._color).pixmap(18, 18))
         self._label = plain_label("", name + "Text")
         row = QHBoxLayout(self)
+        row.setContentsMargins(16, 9, 14, 9)
         row.addWidget(icon, 0, Qt.AlignmentFlag.AlignTop)
         row.addWidget(self._label, 1)
         self.hide()
+
+    def paintEvent(self, event) -> None:
+        """Draw the frame in the color of the message."""
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        area = QRectF(self.rect()).adjusted(1, 1, -1, -1)
+        color = QColor(self._color)
+        painter.setPen(QPen(color, 1.2))
+        color.setAlpha(28)
+        painter.setBrush(color)
+        painter.drawPolygon(theme.cut_shape(area, 11))
+        painter.fillRect(
+            QRectF(area.left(), area.top() + 7, 4, area.height() - 7),
+            QColor(self._color),
+        )
+        painter.end()
 
     def text(self) -> str:
         """Return the shown text."""

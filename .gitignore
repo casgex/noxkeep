@@ -11,5 +11,6 @@ vault-data/
 state.json
 uploaded.json
 automatic.json
+closing-explained
 .env
 .env.*

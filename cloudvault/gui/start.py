@@ -6,7 +6,6 @@ from pathlib import Path
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QFontDatabase
 from PySide6.QtWidgets import (
-    QCheckBox,
     QComboBox,
     QFileDialog,
     QFormLayout,
@@ -17,7 +16,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from cloudvault.gui import theme
 from cloudvault.gui.clipboard import CopyState
+from cloudvault.gui.neon import Emblem, NeonCheck, NeonCombo
 from cloudvault.keys import (
     WORD_COUNT,
     read_words,
@@ -47,6 +48,7 @@ class StartPage(QWidget):
         """Create the welcome screen for ``folder``."""
         super().__init__(parent)
         layout = narrow_column(self)
+        layout.addWidget(Emblem(theme.app_icon()))
         layout.addWidget(title_label("Welcome to CloudVault"))
         layout.addWidget(
             plain_label(
@@ -68,6 +70,7 @@ class StartPage(QWidget):
         self.folder_button = button(
             "Use another vault folder…", "folderButton"
         )
+        self.create_button.setDefault(True)
         self.create_button.clicked.connect(self.create_chosen.emit)
         self.recover_button.clicked.connect(self.recover_chosen.emit)
         self.folder_button.clicked.connect(self._choose_folder)
@@ -88,6 +91,10 @@ class StartPage(QWidget):
         )
         dialog.open()
 
+    def show_error(self, text: str) -> None:
+        """Show an error."""
+        self.error_banner.show_text(text)
+
     def _folder_picked(self, path: str) -> None:
         """Send the folder picked in the dialog."""
         if is_changed_name(path):
@@ -107,6 +114,7 @@ class UnlockPage(QWidget):
         super().__init__(parent)
         self._busy = False
         layout = narrow_column(self)
+        layout.addWidget(Emblem(theme.app_icon()))
         layout.addWidget(title_label("Unlock your vault"))
         self.folder_label = ElidedLabel("folderLabel")
         self.folder_label.show_text(f"Vault folder: {folder}")
@@ -215,7 +223,7 @@ class SetupPage(QWidget):
         self.folder_label.show_text(f"Vault folder: {folder}")
         layout.addWidget(self.folder_label)
         form = QFormLayout()
-        self.target_box = QComboBox()
+        self.target_box = NeonCombo()
         self.target_box.setObjectName("targetBox")
         self.target_box.setEditable(True)
         # The box must not replace what was typed by a similar entry.
@@ -256,7 +264,7 @@ class SetupPage(QWidget):
                 "25 words, or the code of an older vault"
             )
             code_row = QHBoxLayout()
-            self.show_code_box = QCheckBox("Show what I type")
+            self.show_code_box = NeonCheck("Show what I type")
             self.show_code_box.setObjectName("showCodeBox")
             code_row.addWidget(self.show_code_box)
             self.code_hint = plain_label("", "codeHint")
@@ -539,7 +547,7 @@ class CodeView(QWidget):
         )
         layout.addWidget(self.code_label)
         row = QHBoxLayout()
-        self.copy_button = button("Copy", "copyButton", "edit-copy")
+        self.copy_button = button("Copy", "copyButton", "copy")
         self.copy_note = plain_label(COPY_HINT, "copyNote")
         row.addWidget(self.copy_button)
         row.addWidget(self.copy_note, 1)
@@ -580,6 +588,7 @@ class CodePage(QWidget):
         self.info_label = plain_label(CODE_INFO_TEXT, "infoLabel")
         layout.addWidget(self.info_label)
         self.written_button = button("I have saved them", "writtenButton")
+        self.written_button.setDefault(True)
         layout.addWidget(self.written_button)
         self.error_banner = Banner("error", "errorBanner")
         layout.addWidget(self.error_banner)

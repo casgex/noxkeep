@@ -6,13 +6,13 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
-    QProgressBar,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
 
 from cloudvault._text import escape_text
+from cloudvault.gui.neon import NeonBar
 from cloudvault.gui.widgets import (
     Banner,
     button,
@@ -184,7 +184,7 @@ class ConnectPage(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         self.wait_label = plain_label("", "waitLabel")
         layout.addWidget(self.wait_label)
-        self.busy_bar = QProgressBar()
+        self.busy_bar = NeonBar()
         self.busy_bar.setObjectName("busyBar")
         self.busy_bar.setRange(0, 0)
         self.busy_bar.setTextVisible(False)

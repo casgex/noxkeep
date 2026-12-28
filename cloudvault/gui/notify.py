@@ -3,7 +3,7 @@
 import subprocess
 
 
-def notify(text: str) -> None:
+def notify(text: str, icon: str = "dialog-warning") -> None:
     """Show ``text``, which must not have names of files.
 
     Other programs can read it, and the desktop keeps a history.
@@ -12,7 +12,7 @@ def notify(text: str) -> None:
         subprocess.Popen(
             [
                 "notify-send", "--app-name=CloudVault",
-                "--icon=dialog-warning", "CloudVault", text,
+                f"--icon={icon}", "CloudVault", text,
             ],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,

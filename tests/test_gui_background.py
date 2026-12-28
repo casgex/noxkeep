@@ -35,7 +35,7 @@ from cloudvault.vault import Vault
 from tests.test_unchanged import TEST_FILE_SYSTEM
 
 
-class BackgroundTestCase(app_tests.WindowTestCase):
+class BackgroundTools(app_tests.WindowTestCase):
     """A window with folders that are uploaded automatically."""
 
     def setUp(self):
@@ -92,6 +92,10 @@ class BackgroundTestCase(app_tests.WindowTestCase):
         for path in folder.iterdir():
             path.write_bytes(b"damaged!")
 
+
+class BackgroundTestCase(BackgroundTools):
+    """What the automatic uploads do in the window."""
+
     # -- choosing folders ----------------------------------------------
 
     def test_nothing_happens_without_a_choice(self):
@@ -105,7 +109,7 @@ class BackgroundTestCase(app_tests.WindowTestCase):
 
     def test_choose_a_folder(self):
         window = self.unlocked()
-        self.press(window, "automaticButton")
+        self.press(window, "automaticEntry")
         page = window.page
         self.assertIsInstance(page, AutomaticPage)
         page.add_folder(self.docs)

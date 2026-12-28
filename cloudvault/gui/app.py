@@ -15,8 +15,8 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable
 
-from PySide6.QtCore import QEvent, QSocketNotifier, Qt, QTimer, QUrl
-from PySide6.QtGui import QDesktopServices, QGuiApplication, QIcon
+from PySide6.QtCore import QEvent, QSocketNotifier, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QDesktopServices, QGuiApplication
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
@@ -33,6 +33,7 @@ from cloudvault._text import (
     escape_text,
 )
 from cloudvault import automatic
+from cloudvault.gui import theme
 from cloudvault.accounts import (
     GOOGLE,
     ONEDRIVE,
@@ -54,8 +55,18 @@ from cloudvault.gui.clipboard import CopyState, SecretClipboard
 from cloudvault.gui.connect import ConnectPage
 from cloudvault.gui.files import FilesPage
 from cloudvault.gui.folder import FolderDialog
-from cloudvault.gui.menu import MenuError, add_entry, remove_entry
+from cloudvault.gui.menu import (
+    MenuError,
+    add_entry,
+    add_login,
+    has_login,
+    has_other_login,
+    remove_entry,
+    remove_login,
+)
+from cloudvault.gui.neon import Backdrop, NeonButton
 from cloudvault.gui.notify import notify
+from cloudvault.gui.single import Single
 from cloudvault.gui.start import (
     CodePage,
     RevealPage,
@@ -69,7 +80,9 @@ from cloudvault.gui.text import (
     automatic_status,
     describe_error,
     summary,
+    tray_status,
 )
+from cloudvault.gui.tray import Tray
 from cloudvault.gui.transfer import (
     ProgressPage,
     RestorePage,
@@ -91,6 +104,8 @@ from cloudvault.vault import (
 
 LOCK_AFTER_SECONDS = 600
 _MARKER = "recovery-code-not-confirmed"
+# There after the user was told once that uploads go on without a window.
+_HINT = "closing-explained"
 _USE = frozenset(
     {
         QEvent.Type.KeyPress,
@@ -110,6 +125,11 @@ _ENDED_RESTORE = (
 )
 
 
+def _usual_folder() -> Path:
+    """Return the vault folder that is used without another choice."""
+    return Path.home() / ".local/share/cloudvault"
+
+
 def _now() -> float:
     """Return a time that also runs while the computer sleeps."""
     return time.clock_gettime(time.CLOCK_BOOTTIME)
@@ -123,16 +143,16 @@ def _has_vault(folder: Path) -> bool:
     )
 
 
-def _set_marker(folder: Path) -> None:
-    """Note that the recovery code was not confirmed yet.
+def _set_marker(folder: Path, name: str = _MARKER) -> None:
+    """Note something, usually that the code was not confirmed yet.
 
-    The file is empty. If the program ends while the code is shown, the
-    code is shown again after the next unlock.
+    The file is empty. If the program ends while the recovery code is
+    shown, the code is shown again after the next unlock.
     """
     try:
         os.close(
             os.open(
-                folder / _MARKER,
+                folder / name,
                 os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
                 0o600,
             )
@@ -232,6 +252,9 @@ def _details(report: Report | None, warnings: list[str]) -> list[str]:
 class MainWindow(QMainWindow):
     """Shows one screen at a time and does one task at a time."""
 
+    # The window was closed for good.
+    gone = Signal()
+
     def __init__(
         self, folder: Path, lock_after: float = LOCK_AFTER_SECONDS
     ) -> None:
@@ -251,6 +274,12 @@ class MainWindow(QMainWindow):
         self._quitting = False
         # Whether only an automatic upload keeps the program from ending.
         self._ending = False
+        # Whether closing ends the program although uploads could go on.
+        self._leaving = False
+        # Asks for the right to show another vault, if others can have it.
+        self.take_folder: Callable[[Path], bool] | None = None
+        # The icon next to the clock, if there is one.
+        self.tray: Tray | None = None
         self._creating = False
         self._too_late = False
         # The last result, and the one that a lock took off the screen.
@@ -274,7 +303,8 @@ class MainWindow(QMainWindow):
         self._clipboard = SecretClipboard(self)
         self._clipboard.changed.connect(self._copy_changed)
         self._stack = QStackedWidget()
-        self.setCentralWidget(self._stack)
+        self._backdrop = Backdrop(self._stack, theme.app_icon())
+        self.setCentralWidget(self._backdrop)
         self._progress_timer = QTimer(self)
         self._progress_timer.setInterval(100)
         self._progress_timer.timeout.connect(self._show_progress)
@@ -302,6 +332,13 @@ class MainWindow(QMainWindow):
             if other not in (page, self._files, self._form):
                 self._stack.removeWidget(other)
                 other.deleteLater()
+        if self.vault is not None:
+            self._backdrop.show_state("Open", theme.YELLOW)
+        elif _has_vault(self.folder):
+            self._backdrop.show_state("Locked", theme.CYAN)
+        else:
+            self._backdrop.show_state("No vault", theme.DIM)
+        self._backdrop.sweep()
 
     def show_start(self) -> None:
         """Show the first screen that fits the vault folder."""
@@ -322,6 +359,9 @@ class MainWindow(QMainWindow):
 
     def use_folder(self, folder: Path) -> None:
         """Use another vault folder until the program ends."""
+        if self.take_folder is not None and not self.take_folder(folder):
+            self.page.show_error("This vault is open in another window.")
+            return
         if Path(folder) != self.folder:
             self._background.close()
         self.folder = Path(folder)
@@ -555,6 +595,8 @@ class MainWindow(QMainWindow):
                 replace(self._background.settings, every=minutes)
             )
         )
+        page.login_wanted.connect(self._change_login)
+        page.set_login(has_login(self._login_vault()))
         page.anyway_wanted.connect(self._background.allow)
         page.now_wanted.connect(self._background.start_now)
         page.details_wanted.connect(self._show_automatic_details)
@@ -592,6 +634,37 @@ class MainWindow(QMainWindow):
         else:
             add()
 
+    def _login_vault(self) -> Path | None:
+        """Return the vault for the login entry, ``None`` for the usual."""
+        return None if self.folder == _usual_folder() else self.folder
+
+    def _change_login(self, on: bool) -> None:
+        """Start CloudVault at login, or not any more."""
+        if on and has_other_login(self._login_vault()):
+            self.page.set_login(False)
+            self._ask(
+                "CloudVault already starts at login with other settings. "
+                "Replace them?",
+                "Replace",
+                lambda: self._set_login(True),
+            )
+            return
+        self._set_login(on)
+
+    def _set_login(self, on: bool) -> None:
+        """Write or remove the file for the login."""
+        text = ""
+        try:
+            if on:
+                add_login(self._login_vault())
+            else:
+                remove_login()
+        except MenuError as exc:
+            text = describe_error(exc)
+        if isinstance(self.page, AutomaticPage):
+            self.page.show_error(text)
+            self.page.set_login(has_login(self._login_vault()))
+
     def _change_automatic(self, settings: automatic.Settings) -> None:
         """Store other settings for the automatic uploads."""
         if self.vault is None:
@@ -617,6 +690,13 @@ class MainWindow(QMainWindow):
 
     def _show_background(self) -> None:
         """Show how the automatic uploads are going."""
+        if self.tray is not None:
+            self.tray.update(
+                self._background.active,
+                tray_status(self._background),
+                busy=self._background.busy,
+                problem=bool(self._background.problems),
+            )
         if self._files is not None:
             self._files.show_automatic(
                 automatic_status(self._background, here=False)
@@ -671,7 +751,7 @@ class MainWindow(QMainWindow):
 
         ``alone`` stops the automatic uploads until it has ended.
         """
-        if self.task is not None or self._quitting:
+        if self.task is not None or self._quitting or self._ending:
             return
 
         def finished(task: Task) -> None:
@@ -736,6 +816,7 @@ class MainWindow(QMainWindow):
             self._sign_in = None
             self.lock()
             return
+        self._leaving = False
         done(task)
 
     def _show_progress(self) -> None:
@@ -1176,8 +1257,7 @@ class MainWindow(QMainWindow):
         """Forget the key and all names, and show the first screen."""
         if self.task is not None:
             return
-        for dialog in self.findChildren(QDialog):
-            dialog.close()
+        self._close_dialogs()
         if (
             isinstance(self.page, (ConnectPage, ResultPage))
             or self.page is self._form
@@ -1196,6 +1276,11 @@ class MainWindow(QMainWindow):
         self.show_start()
         # The old screens are deleted first; then nothing holds the key.
         QTimer.singleShot(0, gc.collect)
+
+    def _close_dialogs(self) -> None:
+        """Close questions and other small windows without an answer."""
+        for dialog in self.findChildren(QDialog):
+            dialog.close()
 
     def _look_at_use(self) -> None:
         """Watch all windows of this program, and lock if it is time."""
@@ -1253,8 +1338,72 @@ class MainWindow(QMainWindow):
             self._last_use = _now()
         return super().eventFilter(watched, event)
 
+    def set_tray(self, tray: Tray) -> None:
+        """Use ``tray`` as the icon next to the clock."""
+        self.tray = tray
+        tray.open_wanted.connect(self.appear)
+        tray.now_wanted.connect(self._background.start_now)
+        tray.quit_wanted.connect(self.leave)
+        self._show_background()
+
+    def appear(self, token: str = "") -> bool:
+        """Show the window in front; return ``False`` if it is ending.
+
+        ``token`` comes from the desktop and allows it to take the focus.
+        """
+        if self._quitting or self._ending:
+            return False
+        if self._closing:
+            if self.task is not None and self.task.control.cancelled:
+                return False
+            # Only waiting for the end of the work: the user came back.
+            self._closing = self._leaving = False
+        if token:
+            os.environ["XDG_ACTIVATION_TOKEN"] = token
+        # After the computer slept, this may come before the timer.
+        self._lock_if_unused()
+        self._last_use = _now()
+        self.setWindowState(
+            self.windowState() & ~Qt.WindowState.WindowMinimized
+        )
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        return True
+
+    def leave(self) -> None:
+        """End the program, also if uploads could go on without a window."""
+        if self.task is not None or isinstance(self.page, CodePage):
+            # There is a question to answer first.
+            self.appear()
+        self._leaving = True
+        self.close()
+
+    def _goes_on(self) -> bool:
+        """Return whether uploads go on when the window is closed."""
+        return (
+            not self._leaving
+            and self.tray is not None
+            and self.tray.usable
+            and self._background.active
+        )
+
+    def _hide(self) -> None:
+        """Lock, and leave only the icon next to the clock."""
+        self.lock()
+        self.hide()
+        if not os.path.lexists(self.folder / _HINT):
+            notify(
+                "Uploads go on. You find CloudVault next to the clock.",
+                "dialog-information",
+            )
+            _set_marker(self.folder, _HINT)
+
     def closeEvent(self, event) -> None:
-        """Close at once, or ask if something would be interrupted."""
+        """Close at once, or ask if something would be interrupted.
+
+        With automatic uploads, only the window goes away.
+        """
         if self._quitting:
             event.accept()
         elif self._ending and self._background.busy:
@@ -1291,20 +1440,28 @@ class MainWindow(QMainWindow):
             )
         else:
             event.accept()
+        if event.isAccepted() and not self._quitting and self._goes_on():
+            event.ignore()
+            self._hide()
         if event.isAccepted() and not self._quitting:
             self._background.close()
             if self._background.busy:
                 # It ends in some seconds, and then closes the window.
                 self._ending = True
+                self._close_dialogs()
                 self._forget()
                 self.hide()
                 QTimer.singleShot(
                     _TIDY_SECONDS * 1000,
+                    self,
                     lambda: self._background.close(quickly=True),
                 )
                 event.ignore()
         if event.isAccepted():
             self._forget()
+            if self.tray is not None:
+                self.tray.hide()
+            self.gone.emit()
 
     def _cancel_and_close(self) -> None:
         """Cancel the task and close as soon as it has ended."""
@@ -1323,12 +1480,14 @@ class MainWindow(QMainWindow):
             return
         box = QMessageBox(self)
         box.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-        box.setIcon(QMessageBox.Icon.Question)
+        box.setIconPixmap(theme.sign_icon("info", theme.YELLOW).pixmap(32, 32))
         box.setWindowTitle("CloudVault")
         box.setTextFormat(Qt.TextFormat.PlainText)
         box.setText(text)
-        accept = box.addButton(yes, QMessageBox.ButtonRole.AcceptRole)
-        back = box.addButton("Back", QMessageBox.ButtonRole.RejectRole)
+        accept = NeonButton(yes)
+        back = NeonButton("Back")
+        box.addButton(accept, QMessageBox.ButtonRole.AcceptRole)
+        box.addButton(back, QMessageBox.ButtonRole.RejectRole)
         box.setDefaultButton(back)
         box.setEscapeButton(back)
         self._question = box
@@ -1337,6 +1496,8 @@ class MainWindow(QMainWindow):
             self._question = None
             if box.clickedButton() is accept:
                 action()
+            else:
+                self._leaving = False
 
         box.finished.connect(answered)
         box.open()
@@ -1366,6 +1527,7 @@ class MainWindow(QMainWindow):
 
     def _end(self) -> None:
         """Close the window and end the program."""
+        self._close_dialogs()
         self._forget()
         if self._background.busy:
             self._ending = True
@@ -1426,6 +1588,46 @@ def _quit_on_signals(window: MainWindow) -> tuple[Any, ...]:
     return read_end, write_end, notifier
 
 
+class _Others:
+    """Shows the window when CloudVault is started again."""
+
+    def __init__(self, window: MainWindow, single: Single) -> None:
+        """Answer from now on."""
+        self._window = window
+        self._single = single
+        self._notifier: QSocketNotifier | None = None
+        window.take_folder = self._move
+        self._watch()
+
+    def _watch(self) -> None:
+        """Wait for programs that ask."""
+        if self._single.listener is not None:
+            self._notifier = QSocketNotifier(
+                self._single.listener.fileno(), QSocketNotifier.Type.Read
+            )
+            self._notifier.activated.connect(
+                lambda *_args: self._single.answer(self._window.appear)
+            )
+
+    def _stop(self) -> None:
+        """Do not wait any more; must come before closing the socket."""
+        if self._notifier is not None:
+            self._notifier.setEnabled(False)
+            self._notifier = None
+
+    def _move(self, folder: Path) -> bool:
+        """Stand for another vault, unless another window does."""
+        self._stop()
+        moved = self._single.move(folder)
+        self._watch()
+        return moved
+
+    def end(self) -> None:
+        """Let another program be the first one."""
+        self._stop()
+        self._single.release()
+
+
 def _change_menu(add: bool, vault: str | None) -> int:
     """Add or remove the start menu entry; return the exit code."""
     try:
@@ -1467,15 +1669,30 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.add_to_menu or args.remove_from_menu:
         return _change_menu(args.add_to_menu, args.vault)
-    folder = Path(args.vault or Path.home() / ".local/share/cloudvault")
+    folder = Path(args.vault) if args.vault else _usual_folder()
     # A crash must not write the key to a file.
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     _install_hooks()
+    single = Single(folder)
+    first = single.claim(os.environ.get("XDG_ACTIVATION_TOKEN", ""))
+    if first is None:
+        text = "CloudVault is already running but does not answer."
+        print(f"error: {text}", file=sys.stderr)
+        notify(text)
+        return 1
+    if not first:
+        print("CloudVault is already running. Its window is shown.")
+        return 0
     app = QApplication(sys.argv[:1])
     app.setApplicationName("CloudVault")
     app.setDesktopFileName("cloudvault")
-    app.setWindowIcon(QIcon(str(Path(__file__).with_name("cloudvault.svg"))))
+    app.setWindowIcon(theme.app_icon())
+    app.setQuitOnLastWindowClosed(False)
+    theme.use(app)
     window = MainWindow(folder.absolute())
+    window.set_tray(Tray(app.windowIcon(), window))
+    window.gone.connect(app.quit, Qt.ConnectionType.QueuedConnection)
+    others = _Others(window, single)
     keep = _quit_on_signals(window)
     window.show()
     code = app.exec()
@@ -1484,4 +1701,5 @@ def main(argv: list[str] | None = None) -> int:
         window.task.wait()
     signal.set_wakeup_fd(-1)
     del keep
+    others.end()
     return code

@@ -25,10 +25,14 @@ How to install and open it: [Set up CloudVault](../README.md#set-up-cloudvault).
 - The window locks after 10 minutes without use, but not while it works for you. [Automatic uploads](#automatic-uploads) go on while it is locked. Lock the screen of your computer too when you leave it.
 - Stop cleaning up, near the end of an upload or of deleting, only leaves old encrypted files in the cloud. They take space but do no harm.
 - After making a vault, write the 25 words of the recovery code on paper. The window asks for two of them. If you close the window before that, it shows the code again when you unlock. Make sure nobody sees your screen, also not through screen sharing.
-- "Recovery code…" shows the 25 words again after you type your passphrase, also for vaults made with an older version.
+- "Recovery code…" in the menu shows the 25 words again after you type your passphrase, also for vaults made with an older version.
 - "Copy" is meant for a password manager. The window clears the clipboard after one minute, and when it locks or closes. Until then other programs can read the words. The clipboard history of KDE leaves them out; other histories may keep them. If another program copies the words too, they can stay there; then copy something else.
 - A phone paired with KDE Connect can get the copied words, keep them and send them back to the clipboard and its history. To prevent that, turn off sharing passwords in the clipboard settings of KDE Connect.
 - The desktop can remember which folders you opened in file dialogs, and names you copy with Ctrl+C stay on the clipboard after locking.
+
+If CloudVault is already open for a vault, starting it again shows that window.
+
+The window has little movement. If you turn animations off in the settings of KDE, there is none.
 
 The entry in the start menu comes from `--add-to-menu`, see [step 3](../README.md#step-3-open-the-window). With `--vault FOLDER` the entry opens that vault. The entry belongs to this project folder: run the command again after you move the folder. `--remove-from-menu` takes the entry out again; the vault stays as it is. Do this before you delete the project folder or PySide6.
 
@@ -49,12 +53,13 @@ Tested with PySide6 6.11 on Fedora with KDE.
 
 ## Automatic uploads
 
-Press **Automatic uploads…** in the window and add the folders, for example your documents. Each folder goes to the top of the vault under its own name.
+Choose **Automatic uploads…** in the menu of the window and add the folders, for example your documents. Each folder goes to the top of the vault under its own name.
 
 - CloudVault uploads new and changed files after you unlock the vault, and then every hour. You can also choose every 15 minutes or once a day. If nothing changed, nothing is sent.
-- This only works while CloudVault is open. You can minimise the window.
+- **You can close the window; the uploads go on.** CloudVault locks and stays next to the clock. Click on the icon to open the window again. **Quit CloudVault** in the menu of the icon ends the program and the uploads. If your desktop has no place for such icons, closing the window ends CloudVault.
+- Tick **Start at login** to open CloudVault each time you log in. It asks for your passphrase; the uploads begin after you typed it. This works for one vault folder. Untick it before you delete the project folder, and tick it again after you move the folder.
 - Files that you delete on this computer stay in the vault. Delete them there too if you do not want them any more. The other way round, a file that you delete only in the vault comes back with the next upload while it is still in a chosen folder.
-- **When the window locks, the uploads go on.** The window hides your files, but the key of the vault stays in the memory of the computer until you close CloudVault. If an upload is running then, this takes some seconds more. Without automatic uploads, locking forgets the key too.
+- **When the window locks, the uploads go on.** The window hides your files, but the key of the vault stays in the memory of the computer until you quit CloudVault. If an upload is running then, this takes some seconds more. Without automatic uploads, locking forgets the key too.
 - Your passphrase is never saved. You type it once each time you open CloudVault.
 - **There are no old versions.** If a virus or a mistake damages your files, the damaged ones would replace the good copies in the vault. So CloudVault stops and asks you first when at least 20 files of a folder that are in the vault have changed, and these are a quarter of them or more, or at least 500. Look at your files before you press **Upload anyway**, which counts once. It cannot notice a few damaged files, so do not keep your only copies in the vault.
 - A large upload is saved in the vault about every 5 minutes. If it is interrupted, only the last minutes are sent again.
@@ -68,7 +73,7 @@ Press **Automatic uploads…** in the window and add the folders, for example yo
 
 ## Folders
 
-Press New folder… in the window, or right-click a folder or an empty place in the list. The new folder is made in the folder you selected or clicked. With the command:
+Choose New folder… in the menu of the window, or right-click a folder or an empty place in the list. The new folder is made in the folder you selected or clicked. With the command:
 
 ```sh
 .venv/bin/python -m cloudvault --vault ~/cloudvault-test/vault create-folder photos/2026

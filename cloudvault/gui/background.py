@@ -159,6 +159,7 @@ class Background(QObject):
         self._again = False
         self._unlisted = False
         self._forget()
+        self.changed.emit()
 
     def _forget(self) -> None:
         """Remove the key from the memory if nothing needs it any more."""

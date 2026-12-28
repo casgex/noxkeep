@@ -119,6 +119,25 @@ def automatic_rows(
     return rows
 
 
+def tray_status(background: "Background") -> str:
+    """Return one line for the icon next to the clock.
+
+    Everybody who sees the screen can read it, so it has no names. The
+    message of an unusual error could have some.
+    """
+    known = (AccessEndedError, VaultBusyError, RemoteError)
+    if (
+        background.running is None
+        and background.error is not None
+        and not isinstance(background.error, known)
+    ):
+        return "The automatic uploads have a problem."
+    return (
+        automatic_status(background, here=False)
+        or "Automatic uploads are on"
+    )
+
+
 def automatic_status(background: "Background", *, here: bool) -> str:
     """Return one line about the automatic uploads.
 

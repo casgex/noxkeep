@@ -278,6 +278,229 @@ class TestMenu(unittest.TestCase):
         self.assertEqual(original, path.read_bytes())
 
 
+class TestLogin(unittest.TestCase):
+    """Tests for the login entry in the autostart folder."""
+
+    def setUp(self):
+        """Use temporary folders for config, data and home."""
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        base = Path(self.tmp.name)
+        self.config = base / "config"
+        self.data = base / "data"
+        self.home = base / "home"
+        for folder in (self.config, self.data, self.home):
+            folder.mkdir()
+        patcher = mock.patch.dict(
+            os.environ,
+            {
+                "XDG_CONFIG_HOME": str(self.config),
+                "XDG_DATA_HOME": str(self.data),
+            },
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(
+            Path, "home", return_value=self.home
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(
+            sys, "executable", "/opt/cloud vault/bin/python"
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def login_path(self):
+        """Return the expected login path in the config folder."""
+        return self.config / "autostart" / "cloudvault.desktop"
+
+    def write_file(self, path, data):
+        """Write bytes to path, creating parent folders."""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        return path
+
+    def test_login_path_uses_absolute_xdg_config_home(self):
+        """login_path uses an absolute XDG_CONFIG_HOME."""
+        self.assertEqual(self.login_path(), menu.login_path())
+
+    def test_login_path_falls_back_when_xdg_unset(self):
+        """login_path falls back to the home folder when unset."""
+        with mock.patch.dict(os.environ) as env:
+            env.pop("XDG_CONFIG_HOME", None)
+            with mock.patch.object(
+                Path, "home", return_value=self.home
+            ):
+                expected = (
+                    self.home / ".config/autostart"
+                    / "cloudvault.desktop"
+                )
+                self.assertEqual(expected, menu.login_path())
+
+    def test_login_path_falls_back_when_xdg_empty(self):
+        """login_path falls back to the home folder when empty."""
+        with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": ""}):
+            with mock.patch.object(
+                Path, "home", return_value=self.home
+            ):
+                expected = (
+                    self.home / ".config/autostart"
+                    / "cloudvault.desktop"
+                )
+                self.assertEqual(expected, menu.login_path())
+
+    def test_login_path_falls_back_when_xdg_relative(self):
+        """login_path falls back when XDG_CONFIG_HOME is relative."""
+        with mock.patch.dict(
+            os.environ, {"XDG_CONFIG_HOME": "relative/config"}
+        ):
+            with mock.patch.object(
+                Path, "home", return_value=self.home
+            ):
+                expected = (
+                    self.home / ".config/autostart"
+                    / "cloudvault.desktop"
+                )
+                self.assertEqual(expected, menu.login_path())
+
+    def test_add_login_writes_creates_folders_and_returns_path(self):
+        """add_login writes UTF-8 text and creates folders."""
+        result = menu.add_login()
+        self.assertEqual(self.login_path(), result)
+        self.assertEqual(
+            menu.entry_text().encode("utf-8"),
+            result.read_bytes(),
+        )
+
+    def test_add_login_with_vault_writes_vault_flag(self):
+        """add_login stores the vault in the written file."""
+        result = menu.add_login(Path("/mnt/my vault"))
+        self.assertIn(
+            '--vault "/mnt/my vault"', result.read_text("utf-8")
+        )
+
+    def test_add_login_replaces_own_entry(self):
+        """An existing CloudVault entry is replaced."""
+        path = self.write_file(
+            self.login_path(),
+            "old\nX-CloudVault-Entry=true\n".encode("utf-8"),
+        )
+        result = menu.add_login()
+        self.assertEqual(path, result)
+        self.assertEqual(
+            menu.entry_text(), result.read_text("utf-8")
+        )
+
+    def test_add_login_refuses_foreign_file_and_keeps_it(self):
+        """A foreign file raises MenuError and stays unchanged."""
+        original = b"foreign\n#X-CloudVault-Entry=true\n"
+        path = self.write_file(self.login_path(), original)
+        with self.assertRaises(menu.MenuError):
+            menu.add_login()
+        self.assertEqual(original, path.read_bytes())
+
+    def test_add_login_oserror_becomes_menu_error_no_extra_files(self):
+        """A blocked autostart folder raises MenuError cleanly."""
+        (self.config / "autostart").write_bytes(b"blocked")
+        with self.assertRaises(menu.MenuError):
+            menu.add_login()
+        self.assertEqual(
+            ["autostart"],
+            sorted(p.name for p in self.config.iterdir()),
+        )
+
+    def test_add_login_leaves_no_other_files(self):
+        """Only the login entry exists after a successful add."""
+        menu.add_login()
+        folder = self.login_path().parent
+        self.assertEqual(
+            ["cloudvault.desktop"],
+            sorted(p.name for p in folder.iterdir()),
+        )
+
+    def test_remove_login_removes_own_entry(self):
+        """remove_login removes our entry and returns True."""
+        menu.add_login()
+        self.assertTrue(menu.remove_login())
+        self.assertFalse(self.login_path().exists())
+
+    def test_remove_login_returns_false_when_absent(self):
+        """remove_login returns False when there is no entry."""
+        self.assertFalse(menu.remove_login())
+
+    def test_remove_login_refuses_foreign_file_and_keeps_it(self):
+        """remove_login keeps a foreign file and raises."""
+        original = b"foreign\n"
+        path = self.write_file(self.login_path(), original)
+        with self.assertRaises(menu.MenuError):
+            menu.remove_login()
+        self.assertEqual(original, path.read_bytes())
+
+    def test_has_login_true_after_add(self):
+        """has_login is True for the entry just written."""
+        menu.add_login()
+        self.assertTrue(menu.has_login())
+
+    def test_has_login_true_with_vault(self):
+        """has_login is True for the entry of this vault."""
+        menu.add_login(Path("/mnt/my vault"))
+        self.assertTrue(menu.has_login(Path("/mnt/my vault")))
+
+    def test_has_login_false_for_another_vault(self):
+        """has_login is False for a different vault."""
+        menu.add_login(Path("/mnt/one"))
+        self.assertFalse(menu.has_login(Path("/mnt/two")))
+        self.assertTrue(menu.has_login(Path("/mnt/one")))
+
+    def test_has_login_false_for_changed_content(self):
+        """has_login is False when the content differs."""
+        path = self.write_file(
+            self.login_path(),
+            menu.entry_text().encode("utf-8") + b"extra\n",
+        )
+        self.assertFalse(menu.has_login())
+        path.write_bytes(b"foreign\n")
+        self.assertFalse(menu.has_login())
+
+    def test_has_login_false_for_link(self):
+        """has_login is False for a link to the right content."""
+        target = self.write_file(
+            self.home / "target.desktop",
+            menu.entry_text().encode("utf-8"),
+        )
+        self.login_path().parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(target, self.login_path())
+        self.assertFalse(menu.has_login())
+
+    def test_has_login_false_for_folder(self):
+        """has_login is False when the path is a folder."""
+        self.login_path().parent.mkdir(parents=True, exist_ok=True)
+        self.login_path().mkdir()
+        self.assertFalse(menu.has_login())
+
+    def test_has_login_false_when_missing(self):
+        """has_login is False when there is no file."""
+        self.assertFalse(menu.has_login())
+
+    def test_has_login_false_when_unreadable(self):
+        """has_login is False and does not raise when unreadable."""
+        path = menu.add_login()
+        path.chmod(0o000)
+        try:
+            self.assertFalse(menu.has_login())
+        finally:
+            path.chmod(0o644)
+
+    def test_has_login_false_for_refused_vault(self):
+        """A refused vault character gives False, not an error."""
+        cases = [f"bad{char}vault" for char in BAD_CHARS]
+        cases.append("bad ")
+        for case in cases:
+            with self.subTest(vault=repr(case)):
+                self.assertFalse(menu.has_login(Path(case)))
+
+
 class CommandTests(unittest.TestCase):
     """The options of the program, each in a process of its own."""
 
@@ -301,6 +524,8 @@ class CommandTests(unittest.TestCase):
                 **os.environ,
                 "HOME": str(self.root),
                 "XDG_DATA_HOME": str(self.root / "data"),
+                "XDG_CONFIG_HOME": str(self.root / "config"),
+                "XDG_RUNTIME_DIR": str(self.root / "run"),
                 "PATH": f"{self.root / 'bin'}:{os.environ['PATH']}",
                 # Fails if a window is opened by mistake.
                 "QT_QPA_PLATFORM": "none-such",

@@ -27,6 +27,7 @@ try:
         QPoint,
         Qt,
     )
+    from PySide6.QtGui import QAction
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import (
         QApplication,
@@ -97,6 +98,13 @@ class WindowTestCase(VaultTestCase):
             self.addCleanup(patcher.stop)
 
         # Never on the desktop of whoever runs the tests.
+        patcher = patch.dict(os.environ, {
+            "XDG_CONFIG_HOME": str(self.root / "config"),
+            "XDG_RUNTIME_DIR": str(self.root / "run"),
+            "DBUS_SESSION_BUS_ADDRESS": f"unix:path={self.root / 'bus'}",
+        })
+        patcher.start()
+        self.addCleanup(patcher.stop)
         patcher = patch.object(app_module, "notify")
         self.notified = patcher.start()
         self.addCleanup(patcher.stop)
@@ -138,10 +146,11 @@ class WindowTestCase(VaultTestCase):
         return window.page
 
     def press(self, window, name):
-        """Press a button of the current screen."""
-        button = window.page.findChild(QPushButton, name)
+        """Press a button or a menu entry of the current screen."""
+        kind = QAction if name.endswith("Entry") else QPushButton
+        button = window.page.findChild(kind, name)
         self.assertTrue(button.isEnabled(), name)
-        button.click()
+        button.trigger() if kind is QAction else button.click()
 
     def type_in(self, window, name, text):
         """Fill a field of the current screen."""
@@ -334,7 +343,7 @@ class Reveal(WindowTestCase):
 
     def ask(self, window, passphrase):
         """Ask for the code with ``passphrase`` and wait for the answer."""
-        self.press(window, "codeButton")
+        self.press(window, "codeEntry")
         page = self.wait_page(window, RevealPage)
         self.type_in(window, "passphraseEdit", passphrase)
         self.press(window, "showButton")
@@ -623,7 +632,7 @@ class Transfers(WindowTestCase):
         self.press(window, "uploadButton")
         self.assertIsInstance(window.page, FilesPage)
         self.assertIn("Refresh", self.text(window, "errorBannerText"))
-        self.press(window, "refreshButton")
+        self.press(window, "refreshEntry")
         self.wait_page(window, FilesPage)
         self.wait(lambda: window.task is None)
         self.assertEqual(self.text(window, "errorBannerText"), "")
@@ -1175,7 +1184,7 @@ class Connect(WindowTestCase):
 
     def test_sign_in_again_for_the_list(self):
         window = self.ended()
-        self.press(window, "refreshButton")
+        self.press(window, "refreshEntry")
         self.wait_page(window, ConnectPage)
         self.assertEqual(self.view(window), 5)
         self.assertIn("gdrive has ended", self.text(window, "renewLabel"))
@@ -1189,7 +1198,7 @@ class Connect(WindowTestCase):
 
     def test_sign_in_again_later(self):
         window = self.ended()
-        self.press(window, "refreshButton")
+        self.press(window, "refreshEntry")
         self.wait_page(window, ConnectPage)
         self.press(window, "renewBackButton")
         page = self.wait_page(window, FilesPage)
@@ -1238,7 +1247,7 @@ class Connect(WindowTestCase):
 
     def test_failed_renewal(self):
         window = self.ended()
-        self.press(window, "refreshButton")
+        self.press(window, "refreshEntry")
         self.wait_page(window, ConnectPage)
         self.press(window, "renewButton")
         sign_in = PretendSignIn.latest
@@ -1251,7 +1260,7 @@ class Connect(WindowTestCase):
     def test_no_renewal_for_another_account(self):
         """The place is a filter over the account that has ended."""
         window = self.ended("below")
-        self.press(window, "refreshButton")
+        self.press(window, "refreshEntry")
         page = self.wait_page(window, FilesPage)
         self.wait(lambda: window.task is None)
         self.assertIs(window.page, page)
@@ -1295,7 +1304,7 @@ class Connect(WindowTestCase):
     def test_no_renewal_for_other_kinds_of_accounts(self):
         window = self.ended()
         self.can_renew.return_value = False
-        self.press(window, "refreshButton")
+        self.press(window, "refreshEntry")
         self.wait(lambda: window.task is None)
         self.assertIsInstance(window.page, FilesPage)
         self.assertIn(
@@ -1306,7 +1315,7 @@ class Connect(WindowTestCase):
 
     def test_renewal_if_rclone_names_no_account(self):
         window = self.ended(None)
-        self.press(window, "refreshButton")
+        self.press(window, "refreshEntry")
         self.wait_page(window, ConnectPage)
         self.assertIn("gdrive has ended", self.text(window, "renewLabel"))
 
@@ -1379,7 +1388,7 @@ class Connect(WindowTestCase):
     def test_sign_in_ends_before_the_timer_looks(self):
         """The computer slept, and the connection was lost."""
         window = self.ended()
-        self.press(window, "refreshButton")
+        self.press(window, "refreshEntry")
         self.wait_page(window, ConnectPage)
         self.press(window, "renewButton")
         window._lock_timer.stop()

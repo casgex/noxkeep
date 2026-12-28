@@ -7,12 +7,10 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QDragEnterEvent, QDropEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
-    QCheckBox,
     QFileDialog,
     QHBoxLayout,
     QHeaderView,
     QListWidget,
-    QProgressBar,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
@@ -22,6 +20,7 @@ from PySide6.QtWidgets import (
 from cloudvault._text import escape_text, format_size
 from cloudvault.control import Progress
 from cloudvault.gui.files import paths_from_urls
+from cloudvault.gui.neon import NeonBar, NeonCheck
 from cloudvault.gui.text import step_text
 from cloudvault.gui.widgets import (
     CHANGED_FOLDER,
@@ -65,7 +64,7 @@ class UploadPage(QWidget):
         title = "Upload"
         if into:
             title = f'Upload to "{escape_text(into)}"'
-        layout.addWidget(title_label(title))
+        layout.addWidget(title_label(title, capitals=not into))
         self.sourcesView = QTreeWidget(self)
         self.sourcesView.setObjectName("sourcesView")
         self.sourcesView.setHeaderLabels(
@@ -85,9 +84,11 @@ class UploadPage(QWidget):
         )
         layout.addWidget(self.sourcesView)
         row = QHBoxLayout()
-        self.filesButton = button("Add files…", "filesButton")
-        self.folderButton = button("Add folder…", "folderButton")
-        self.removeButton = button("Remove", "removeButton")
+        self.filesButton = button("Add files…", "filesButton", "file")
+        self.folderButton = button(
+            "Add folder…", "folderButton", "folder"
+        )
+        self.removeButton = button("Remove", "removeButton", "remove")
         self.filesButton.clicked.connect(self._choose_files)
         self.folderButton.clicked.connect(self._choose_folder)
         self.removeButton.clicked.connect(self._remove_selected)
@@ -96,7 +97,7 @@ class UploadPage(QWidget):
         row.addWidget(self.removeButton)
         row.addStretch(1)
         layout.addLayout(row)
-        self.againBox = QCheckBox(
+        self.againBox = NeonCheck(
             "Send unchanged files again too", self
         )
         self.againBox.setObjectName("againBox")
@@ -280,7 +281,7 @@ class RestorePage(QWidget):
         self.chooseButton = button("Choose folder…", "chooseButton")
         self.chooseButton.clicked.connect(self._choose_folder)
         layout.addWidget(self.chooseButton)
-        self.overwriteBox = QCheckBox(
+        self.overwriteBox = NeonCheck(
             "Replace files that already exist there", self
         )
         self.overwriteBox.setObjectName("overwriteBox")
@@ -376,7 +377,7 @@ class ProgressPage(QWidget):
         layout.addWidget(self.stepLabel)
         self.pathLabel = ElidedLabel("pathLabel")
         layout.addWidget(self.pathLabel)
-        self.bar = QProgressBar(self)
+        self.bar = NeonBar()
         self.bar.setObjectName("bar")
         self.bar.setRange(0, 0)
         layout.addWidget(self.bar)
