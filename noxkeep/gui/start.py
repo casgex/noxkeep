@@ -223,6 +223,7 @@ class SetupPage(QWidget):
     submitted = Signal(str, str, str)
     back_wanted = Signal()
     connect_wanted = Signal()
+    remove_wanted = Signal(str)
 
     def __init__(
         self, folder: Path, recover: bool, parent=None
@@ -260,6 +261,13 @@ class SetupPage(QWidget):
             "Connect a cloud account…", "connectButton"
         )
         form.addRow("", self.connect_button)
+        self.remove_button = button(
+            "Remove this account…", "removeButton"
+        )
+        self.remove_button.setToolTip(
+            "Choose one of the accounts in the list first."
+        )
+        form.addRow("", self.remove_button)
         self.local_button = button(
             "Folder on this computer…", "localButton"
         )
@@ -353,6 +361,9 @@ class SetupPage(QWidget):
             self.ok_button_click
         )
         self.connect_button.clicked.connect(self.connect_wanted.emit)
+        self.remove_button.clicked.connect(
+            lambda: self.remove_wanted.emit(self._account())
+        )
         self.local_button.clicked.connect(self._choose_folder)
         self.back_button.clicked.connect(self.back_wanted.emit)
         self.ok_button.clicked.connect(self._submit)
@@ -432,8 +443,36 @@ class SetupPage(QWidget):
             )
         for widget in self._inputs:
             widget.setEnabled(not self._busy)
+        self.remove_button.setEnabled(
+            not self._busy and bool(self._account())
+        )
         self.back_button.setEnabled(not self._busy)
         self.ok_button.setEnabled(not self._busy and complete)
+
+    def _account(self) -> str:
+        """Return the account of the place if it is in the list, or ""."""
+        name, colon, _path = self.target_box.currentText().partition(":")
+        name = name.strip()
+        listed = {
+            self.target_box.itemText(position).partition(":")[0]
+            for position in range(self.target_box.count())
+        }
+        return name if colon and name in listed else ""
+
+    def forget_account(self, name: str) -> None:
+        """Take an account that was removed out of the list."""
+        self.target_box.blockSignals(True)
+        for position in reversed(range(self.target_box.count())):
+            text = self.target_box.itemText(position)
+            if text.partition(":")[0] == name:
+                self.target_box.removeItem(position)
+        self.target_box.setCurrentText("")
+        self.target_box.blockSignals(False)
+        self.show_error("")
+        self.note_banner.show_text(
+            f"The account {name} was removed. Its files stay in the cloud."
+        )
+        self._refresh()
 
     def set_targets(self, targets: list[str]) -> None:
         """Fill the target list and keep the current text."""

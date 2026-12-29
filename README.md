@@ -160,6 +160,7 @@ On the website of your cloud, you see a folder `noxkeep` with two folders in it,
 - **Delete:** select files or folders and press **Delete…** The files on your computer stay.
 - **Google Drive:** upload or restore something every few months. Google deletes an ID that was not used for 6 months, and Noxkeep then cannot find your vault. [Details](docs/usage.md#google-drive)
 - **Sign in again:** if the access to your cloud has ended, the window offers it.
+- **Remove an account:** choose it in the list when you create a vault and press **Remove this account…** [Details](docs/usage.md#remove-an-account)
 - **New computer:** do steps 1 to 3 there, then [open your vault with the recovery code](docs/usage.md#on-a-new-computer).
 
 Upload, delete or make folders from only one computer at a time.

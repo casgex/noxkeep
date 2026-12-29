@@ -238,6 +238,80 @@ def cloud_name(target: str, control: Control) -> str:
     return name if len(same) == 1 else f"{name} ({account})"
 
 
+@dataclass(frozen=True)
+class Account:
+    """An account that can be removed from this computer."""
+
+    name: str
+    kind: str  # as people call it, such as "Google Drive"
+    has_id: bool  # whether a client ID goes away with it
+
+
+def needs_account(place: str, name: str) -> bool:
+    """Return whether the rclone target ``place`` uses this account.
+
+    It can also be inside, as in ":alias,remote='gdrive:':folder" or in a
+    list of targets. If in doubt, the answer is yes.
+    """
+    return bool(
+        re.search(rf"(?<![\w.+@-]){re.escape(name)}[:,]", place)
+    )
+
+
+def look_up_account(name: str, control: Control) -> Account:
+    """Return the account ``name``, or raise if it must not be removed.
+
+    Only the kinds that ``SignIn`` can connect again are removed. Others
+    can hold what is nowhere else, such as the password of a "crypt".
+    """
+    try:
+        settings = json.loads(_output(control, "config", "dump") or "")
+        found = settings.get(name)
+    except (ValueError, AttributeError):
+        raise RemoteError("rclone cannot read its settings") from None
+    # rclone would take a name with "-" in front as an option.
+    if not isinstance(found, dict) or not re.fullmatch(
+        r"[\w.+@][\w.+@ -]*", name
+    ):
+        raise RemoteError("rclone does not know this account")
+    kind = _kind_name(found)
+    if not kind:
+        raise RemoteError(
+            "Noxkeep only removes accounts of Google Drive and OneDrive; "
+            f'remove this one in a terminal, with "rclone config delete '
+            f'{name}"'
+        )
+    # A "crypt" or an "alias" has the target of another account.
+    for other, values in settings.items():
+        if other != name and isinstance(values, dict) and any(
+            needs_account(str(value), name) for value in values.values()
+        ):
+            raise RemoteError(
+                f"the account {other} in rclone needs this one, so it stays"
+            )
+    return Account(name, kind, bool(found.get("client_id")))
+
+
+def remove_account(account: Account, control: Control) -> None:
+    """Take an account out of the settings of rclone.
+
+    Nothing changes in the cloud. The access is not revoked there: at
+    Google that would also end the access of other accounts with this ID.
+    """
+    name = account.name
+    if look_up_account(name, control) != account:
+        raise RemoteError("this account has changed meanwhile; try again")
+    control.commit()
+    _output(control, "config", "delete", name)
+    # rclone does not tell if it could not write the file.
+    try:
+        left = json.loads(_output(control, "config", "dump") or "")
+    except ValueError:
+        left = {name: None}
+    if name in left:
+        raise RemoteError("rclone could not remove the account")
+
+
 def _check_version(control: Control) -> None:
     """Raise if this rclone is known to be too old."""
     text = _output(control, "version") or ""

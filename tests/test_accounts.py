@@ -742,6 +742,120 @@ class LeftSocketTests(SignInCase):
         self.assertEqual(list(self.runtime.iterdir()), [])
 
 
+class RemovalTests(SignInCase):
+    """Taking an account out of the settings of rclone."""
+
+    text = (
+        "[mine]\ntype = drive\nclient_id = made-up\ntoken = {}\n\n"
+        "[mine2]\ntype = onedrive\ndrive_type = personal\n\n"
+        "[box]\ntype = dropbox\n"
+    )
+
+    def google(self, name="mine"):
+        """Return an account of Google Drive."""
+        return accounts.Account(name, "Google Drive", True)
+
+    def refused(self, name, words):
+        """Check that ``name`` stays, and why."""
+        before = self.settings.read_text()
+        for call, given in (
+            (accounts.look_up_account, name),
+            (accounts.remove_account, self.google(name)),
+        ):
+            with self.assertRaises(RemoteError) as caught:
+                call(given, Control())
+            self.assertIn(words, str(caught.exception))
+        self.assertEqual(self.settings.read_text(), before)
+
+    def test_remove(self):
+        self.write_settings(self.text)
+        self.assertEqual(
+            accounts.look_up_account("mine", Control()),
+            accounts.Account("mine", "Google Drive", True),
+        )
+        self.assertEqual(
+            accounts.look_up_account("mine2", Control()),
+            accounts.Account("mine2", "OneDrive Personal", False),
+        )
+        self.assertEqual(self.settings.read_text(), self.text)
+        accounts.remove_account(self.google(), Control())
+        self.assertEqual(
+            self.settings.read_text().strip(),
+            self.text[self.text.index("[mine2]"):].strip(),
+        )
+        self.assertEqual(self.microsoft.requests, [])
+        accounts.remove_account(
+            accounts.Account("mine2", "OneDrive Personal", False), Control()
+        )
+        self.assertEqual(
+            self.settings.read_text().strip(),
+            self.text[self.text.index("[box]"):].strip(),
+        )
+
+    def test_last_account(self):
+        self.write_settings("[mine]\ntype = drive\nclient_id = x\n")
+        accounts.remove_account(self.google(), Control())
+        self.assertEqual(self.settings.read_text().strip(), "")
+
+    def test_changed_since_the_question(self):
+        text = "[mine]\ntype = onedrive\n"
+        self.write_settings(text)
+        with self.assertRaises(RemoteError) as caught:
+            accounts.remove_account(self.google(), Control())
+        self.assertIn("changed", str(caught.exception))
+        self.assertEqual(self.settings.read_text(), text)
+
+    def test_names_that_are_refused(self):
+        self.write_settings(self.text + "\n[--config]\ntype = drive\n")
+        for name in ("missing", "Mine", "", "--config"):
+            with self.subTest(name):
+                self.refused(name, "does not know")
+        self.refused("box", "rclone config delete box")
+
+    def test_needed_by_another_account(self):
+        for place, needed in (
+            ("mine:folder", True),
+            ("mine,scope=drive:folder", True),
+            ("other:a mine:b", True),
+            ('"mine:b"', True),
+            ("mine2:folder", False),
+            ("not-mine:folder", False),
+            ("other:mine", False),
+        ):
+            with self.subTest(place):
+                self.write_settings(
+                    f"{self.text}\n[secret]\ntype = crypt\n"
+                    f"remote = {place}\n"
+                )
+                if needed:
+                    self.refused("mine", "secret")
+                else:
+                    accounts.remove_account(self.google(), Control())
+                    self.assertNotIn("[mine]", self.settings.read_text())
+
+    def test_settings_with_a_password(self):
+        self.write_settings("RCLONE_ENCRYPT_V0:\nabc\n")
+        self.refused("mine", "cannot read")
+
+    @unittest.skipIf(os.geteuid() == 0, "root may write everywhere")
+    def test_settings_that_cannot_be_written(self):
+        self.write_settings(self.text)
+        self.settings.parent.chmod(0o500)
+        self.addCleanup(self.settings.parent.chmod, 0o700)
+        with self.assertRaises(RemoteError) as caught:
+            accounts.remove_account(self.google(), Control())
+        self.assertIn("could not remove", str(caught.exception))
+        self.assertEqual(self.settings.read_text(), self.text)
+
+    def test_cancelled(self):
+        self.write_settings(self.text)
+        control = Control()
+        control.cancel()
+        with self.assertRaises(CancelledError):
+            accounts.remove_account(self.google(), control)
+        self.assertEqual(self.settings.read_text(), self.text)
+
+
 class RenewalTests(SignInCase):
     """Signing in again to the OneDrive account of a vault."""
 

@@ -983,6 +983,144 @@ class Folders(WindowTestCase):
         self.assertTrue((self.root / "out/photos/2026").is_dir())
 
 
+class RemoveAccount(WindowTestCase):
+    """Removing an account, with the real rclone and made-up settings."""
+
+    def setUp(self):
+        super().setUp()
+        self.settings = self.root / "rclone.conf"
+        self.settings.write_text(
+            "[one]\ntype = drive\nclient_id = made-up\n\n"
+            "[two]\ntype = onedrive\n"
+        )
+
+    def form(self, target="one:noxkeep"):
+        """Return a window with the form for a new vault."""
+        window = self.window()
+        window.show_setup(False)
+        self.wait(lambda: window._targets is None)
+        window.page.target_box.setCurrentText(target)
+        return window
+
+    def ask(self, window):
+        """Press the button and return the question."""
+        self.press(window, "removeButton")
+        self.wait(lambda: self.questions(window))
+        return self.questions(window)[0]
+
+    def test_remove(self):
+        window = self.form()
+        self.type_in(window, "passphraseEdit", "typed before")
+        box = self.ask(window)
+        self.assertIn("Google Drive (one)", box.text())
+        self.assertIn("client ID", box.text())
+        self.assertIn("[one]", self.settings.read_text())
+        box.buttons()[0].click()
+        self.wait(lambda: window.page.target_box.count() == 1)
+        self.assertNotIn("[one]", self.settings.read_text())
+        self.assertIn("[two]", self.settings.read_text())
+        self.assertIn("one was removed", window.page.note_banner.text())
+        self.assertEqual(window.page.passphrase_edit.text(), "typed before")
+        self.assertTrue(window.page.back_button.isEnabled())
+
+    def test_back(self):
+        before = self.settings.read_text()
+        window = self.form("two:noxkeep")
+        box = self.ask(window)
+        self.assertNotIn("client ID", box.text())
+        self.assertEqual(box.defaultButton().text(), "Back")
+        box.defaultButton().click()
+        self.assertEqual(window.page.target_box.count(), 2)
+        self.assertTrue(window.page.back_button.isEnabled())
+        self.assertIsNone(window.task)
+        self.assertEqual(self.settings.read_text(), before)
+
+    def vault_at(self, target):
+        """Make the usual vault say that its files are at ``target``."""
+        path = self.vault_dir / "config.json"
+        if target is None:
+            path.write_text("damaged")
+            return
+        document = json.loads(path.read_text())
+        document["remote"] = target
+        path.write_text(json.dumps(document))
+
+    def test_account_of_the_usual_vault(self):
+        self.create()
+        config = (self.vault_dir / "config.json").read_text()
+        for target, stays in (
+            ("one:noxkeep", True),
+            ("one,scope=drive:noxkeep", True),
+            (":alias,remote='one:':noxkeep", True),
+            (None, True),
+            ("two:noxkeep", False),
+        ):
+            (self.vault_dir / "config.json").write_text(config)
+            self.vault_at(target)
+            with self.subTest(target), patch.object(
+                app_module, "usual_folder", lambda: self.vault_dir
+            ):
+                window = self.form()
+                window.folder = self.root / "another"
+                self.press(window, "removeButton")
+                self.assertEqual(window.task is None, stays)
+                if stays:
+                    self.assertIn(
+                        "Your vault on", window.page.error_banner.text()
+                    )
+                else:
+                    self.wait(lambda: self.questions(window))
+
+    def test_vault_made_while_the_question_is_open(self):
+        self.create()
+        with patch.object(
+            app_module, "usual_folder", lambda: self.vault_dir
+        ):
+            window = self.form()
+            window.folder = self.root / "another"
+            box = self.ask(window)
+            self.vault_at("one:noxkeep")
+            box.buttons()[0].click()
+        self.assertIn("needs it", window.page.error_banner.text())
+        self.assertIsNone(window.task)
+        self.assertIn("[one]", self.settings.read_text())
+
+    def test_closing_does_not_hide_a_failure(self):
+        for error in (RemoteError("no way"), None):
+            go = threading.Event()
+
+            def slow(_account, _control):
+                go.wait(10)
+                if error is not None:
+                    raise error
+
+            with self.subTest(error=error), patch.object(
+                app_module, "remove_account", slow
+            ):
+                window = self.form()
+                self.ask(window).buttons()[0].click()
+                self.assertFalse(window.close())
+                go.set()
+                self.wait(lambda: window.task is None)
+                self.assertEqual(window.isVisible(), error is not None)
+                if error is not None:
+                    self.assertEqual(
+                        window.page.error_banner.text(), "No way"
+                    )
+
+    def test_failure(self):
+        window = self.form()
+        box = self.ask(window)
+        with patch.object(
+            app_module, "remove_account", side_effect=RemoteError("no way")
+        ):
+            box.buttons()[0].click()
+            self.wait(lambda: window.page.error_banner.text())
+        self.assertEqual(window.page.error_banner.text(), "No way")
+        self.assertEqual(window.page.target_box.count(), 2)
+        self.assertTrue(window.page.back_button.isEnabled())
+
+
 class PretendSignIn:
     """Stands in for ``SignIn``: the test decides what happens."""
 

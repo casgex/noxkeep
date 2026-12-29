@@ -412,6 +412,45 @@ class SetupPageTests(unittest.TestCase):
                 )
                 self.assertEqual(box.currentText(), "mine:noxkeep")
 
+    def test_remove_needs_an_account_of_the_list(self):
+        page = self.make(False)
+        remove = widget(page, QPushButton, "removeButton")
+        page.set_targets(["one:noxkeep", "two:noxkeep"])
+        for text, name in (
+            ("", ""),
+            ("one", ""),
+            ("three:noxkeep", ""),
+            ("/one:noxkeep", ""),
+            ("one:noxkeep", "one"),
+            (" two:other", "two"),
+        ):
+            with self.subTest(text):
+                got = []
+                page.target_box.setCurrentText(text)
+                page.remove_wanted.connect(got.append)
+                self.assertEqual(remove.isEnabled(), bool(name))
+                remove.click()
+                self.assertEqual(got, [name] if name else [])
+                page.remove_wanted.disconnect(got.append)
+        page.set_busy(True)
+        self.assertFalse(remove.isEnabled())
+
+    def test_forget_account(self):
+        page = self.make(True)
+        page.set_targets(["one:noxkeep", "one2:noxkeep"])
+        page.use_account("one")
+        page.forget_account("one")
+        box = page.target_box
+        self.assertEqual(
+            [box.itemText(i) for i in range(box.count())],
+            ["one2:noxkeep", "one2:cloudvault"],
+        )
+        self.assertEqual(box.currentText(), "")
+        self.assertIn("one was removed", page.note_banner.text())
+        self.assertFalse(
+            widget(page, QPushButton, "removeButton").isEnabled()
+        )
+
     def test_show_error_keeps_fields_and_busy_disables(self):
         page = self.make(False)
         self.fill(page)

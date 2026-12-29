@@ -38,12 +38,16 @@ from noxkeep.gui import theme
 from noxkeep.accounts import (
     GOOGLE,
     ONEDRIVE,
+    Account,
     ImportSignIn,
     ReadAccess,
     Renewal,
     SignIn,
     can_renew,
     cloud_name,
+    look_up_account,
+    needs_account,
+    remove_account,
 )
 from noxkeep.container import is_reliable
 from noxkeep.control import Control
@@ -425,6 +429,7 @@ class MainWindow(QMainWindow):
         page = SetupPage(self.folder, recover)
         page.back_wanted.connect(self.show_start)
         page.connect_wanted.connect(self.show_connect)
+        page.remove_wanted.connect(self.ask_remove_account)
         page.submitted.connect(
             lambda target, code, passphrase: self.set_up(
                 recover, target, code, passphrase
@@ -462,6 +467,56 @@ class MainWindow(QMainWindow):
         )
         page.page_wanted.connect(self._open_page)
         self._show_connect_page(page)
+
+    def ask_remove_account(self, name: str) -> None:
+        """Ask if an account goes away from this computer; then do it."""
+        form = self._form
+
+        def run(
+            work: Callable[[Control], Any], then: Callable[[Any], None]
+        ) -> None:
+            def done(task: Task) -> None:
+                form.set_busy(False)
+                if task.error is not None:
+                    form.show_error(describe_error(task.error))
+                else:
+                    then(task.result)
+
+            for folder in {usual_folder(), self.folder}:
+                target = vault_target(folder)
+                if target is None and _has_vault(folder):
+                    form.show_error(
+                        "Your vault on this computer may need it: its "
+                        "config.json cannot be read."
+                    )
+                    return
+                if needs_account(target or "", name):
+                    form.show_error("Your vault on this computer needs it.")
+                    return
+            if self.task is None:
+                form.show_error("")
+                form.set_busy(True)
+                self._start("", work, done)
+
+        def ask(account: Account) -> None:
+            text = (
+                f"Remove {account.kind} ({name}) from this computer?\n\n"
+                "The files in the cloud stay. A vault there cannot be opened "
+                "here until you connect the account again."
+            )
+            if account.has_id:
+                text += " That needs the same client ID and secret."
+            self._ask(text, "Remove", lambda: remove(account))
+
+        def remove(account: Account) -> None:
+            run(
+                functools.partial(remove_account, account),
+                lambda _none: form.forget_account(name),
+            )
+            # Closing the window now must not hide an error.
+            self._too_late = self.task is not None
+
+        run(functools.partial(look_up_account, name), ask)
 
     def _show_connect_page(self, page: ConnectPage) -> None:
         """Show a page that leads to a sign-in in the browser."""

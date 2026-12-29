@@ -2,7 +2,7 @@
 
 The details of using Noxkeep. Start with [Set up Noxkeep](../README.md#set-up-noxkeep) in the README.
 
-[Passphrase and recovery code](#passphrase-and-recovery-code) · [The window](#the-window) · [Uploads](#uploads) · [Automatic uploads](#automatic-uploads) · [Import from the cloud](#import-from-the-cloud) · [Folders](#folders) · [Delete files](#delete-files) · [Commands](#commands) · [OneDrive](#onedrive) · [Google Drive](#google-drive) · [Other clouds](#other-clouds) · [Sign in again](#sign-in-again) · [On a new computer](#on-a-new-computer) · [How it protects files](#how-it-protects-files) · [Good to know](#good-to-know)
+[Passphrase and recovery code](#passphrase-and-recovery-code) · [The window](#the-window) · [Uploads](#uploads) · [Automatic uploads](#automatic-uploads) · [Import from the cloud](#import-from-the-cloud) · [Folders](#folders) · [Delete files](#delete-files) · [Commands](#commands) · [OneDrive](#onedrive) · [Google Drive](#google-drive) · [Other clouds](#other-clouds) · [Remove an account](#remove-an-account) · [Sign in again](#sign-in-again) · [On a new computer](#on-a-new-computer) · [How it protects files](#how-it-protects-files) · [Good to know](#good-to-know)
 
 ## Passphrase and recovery code
 
@@ -205,6 +205,20 @@ rclone knows many more clouds. Only Google Drive and OneDrive have been tried wi
 
 1. Connect your cloud with `rclone config` in a terminal and give it a name, for example `mycloud`.
 2. When you create the vault, type its place yourself: the name, a colon and a folder, for example `mycloud:noxkeep`.
+
+## Remove an account
+
+The list under "Place in the cloud" suggests a place for each account that rclone knows, also from earlier tries. It does not show folders that exist. To take an account out of the list:
+
+1. Choose "Create a new vault". If this computer has a vault already, first press "Use another vault folder…" and choose an empty folder.
+2. Choose the account in the list and press **Remove this account…**
+
+- Only the saved sign-in on this computer goes away. The files in the cloud stay; delete a vault folder that you do not need on the website of your cloud.
+- With Google Drive, the client ID and secret go away too. To connect the account again and find a vault there, you need the same [ID](#google-drive).
+- Other programs that use this account through rclone cannot use it any more either.
+- The permission in your Google or Microsoft account stays. At Google, do not remove it while you need another vault there: that can end the access of all your IDs.
+- An account stays if the vault on this computer uses it, or if another account in rclone needs it. Noxkeep does not know of vaults in other folders on this computer.
+- Accounts of other clouds are only removed in a terminal, with `rclone config delete NAME`.
 
 ## Sign in again
 
