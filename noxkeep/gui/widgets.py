@@ -4,6 +4,8 @@ Every text goes through ``escape_text`` and is shown as plain text, so a
 file name can neither look like formatting nor change the direction.
 """
 
+import html
+
 from PySide6.QtCore import QRectF, QSize, Qt
 from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import (
@@ -153,6 +155,11 @@ def narrow_column(
         outer.addLayout(middle)
         outer.addStretch(2)
     return inner
+
+
+def tool_tip(text: str) -> str:
+    """Return ``text`` so that Qt shows it as it is, never as HTML."""
+    return f"<qt>{html.escape(escape_text(text))}</qt>"
 
 
 class ElidedLabel(QLabel):

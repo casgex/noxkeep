@@ -1,6 +1,7 @@
 """The main window: opens the vault, does the work, locks and closes."""
 
 import argparse
+import functools
 import gc
 import hmac
 import os
@@ -40,6 +41,7 @@ from noxkeep.accounts import (
     Renewal,
     SignIn,
     can_renew,
+    cloud_name,
 )
 from noxkeep.container import is_reliable
 from noxkeep.control import Control
@@ -91,6 +93,7 @@ from noxkeep.gui.transfer import (
 )
 from noxkeep.index import IndexEntry
 from noxkeep.keys import load_key_file, to_recovery_code
+from noxkeep.remote import Remote
 from noxkeep.vault import (
     Listing,
     Report,
@@ -101,6 +104,7 @@ from noxkeep.vault import (
     open_vault,
     recover_vault,
     usual_folder,
+    vault_target,
 )
 
 LOCK_AFTER_SECONDS = 600
@@ -286,6 +290,7 @@ class MainWindow(QMainWindow):
         self._files: FilesPage | None = None
         self._form: QWidget | None = None
         self._targets: Task | None = None
+        self._cloud: Task | None = None
         self._sign_in: SignIn | None = None
         # Whether to lock as soon as the sign-in has ended.
         self._lock_next = False
@@ -346,12 +351,40 @@ class MainWindow(QMainWindow):
             if self._background.active:
                 notes.append(_STILL_UPLOADING)
             page.show_note("\n".join(notes))
+            self._find_cloud(page)
         else:
             page = StartPage(self.folder)
             page.create_chosen.connect(lambda: self.show_setup(False))
             page.recover_chosen.connect(lambda: self.show_setup(True))
         page.folder_chosen.connect(self.use_folder)
         self._show(page)
+
+    def _find_cloud(self, page: UnlockPage) -> None:
+        """Let ``page`` tell where the files are; rclone may need a while."""
+        target = vault_target(self.folder)
+        # An answer for an earlier screen can be about another vault.
+        self._cloud = None
+        try:
+            local = target is None or Remote(target).local_path is not None
+        except ValueError:
+            target, local = None, True
+        if target is None:
+            page.show_cloud("unknown")
+        elif local:
+            page.show_cloud("a folder on this computer")
+        else:
+            self._cloud = Task(
+                functools.partial(cloud_name, target), self._cloud_known, self
+            )
+            self._cloud.start()
+
+    def _cloud_known(self, task: Task) -> None:
+        """Show the name of the cloud if it is still wanted."""
+        if task is self._cloud:
+            self._cloud = None
+            if isinstance(self.page, UnlockPage):
+                self.page.show_cloud(task.result or "unknown")
+        task.deleteLater()
 
     def use_folder(self, folder: Path) -> None:
         """Use another vault folder until the program ends."""

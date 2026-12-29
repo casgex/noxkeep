@@ -34,7 +34,17 @@ from noxkeep.gui.widgets import (
     narrow_column,
     plain_label,
     title_label,
+    tool_tip,
 )
+from noxkeep.vault import usual_folder
+
+
+def _folder_label(folder: Path) -> ElidedLabel:
+    """Show the vault folder, but only if it is not the usual one."""
+    label = ElidedLabel("folderLabel")
+    label.show_text(f"Vault folder: {folder}")
+    label.setVisible(folder != usual_folder())
+    return label
 
 
 class StartPage(QWidget):
@@ -57,8 +67,7 @@ class StartPage(QWidget):
                 "introLabel",
             )
         )
-        self.folder_label = ElidedLabel("folderLabel")
-        self.folder_label.show_text(f"Vault folder: {folder}")
+        self.folder_label = _folder_label(folder)
         layout.addWidget(self.folder_label)
         self.create_button = button(
             "Create a new vault", "createButton"
@@ -116,9 +125,10 @@ class UnlockPage(QWidget):
         layout = narrow_column(self)
         layout.addWidget(Emblem(theme.app_icon()))
         layout.addWidget(title_label("Unlock your vault"))
-        self.folder_label = ElidedLabel("folderLabel")
-        self.folder_label.show_text(f"Vault folder: {folder}")
-        layout.addWidget(self.folder_label)
+        self.cloud_label = ElidedLabel("cloudLabel")
+        self.cloud_label.show_text("Stored in: …")
+        self.cloud_label.setToolTip(tool_tip(f"Vault folder: {folder}"))
+        layout.addWidget(self.cloud_label)
         self.passphrase_edit = QLineEdit()
         self.passphrase_edit.setObjectName("passphraseEdit")
         self.passphrase_edit.setEchoMode(
@@ -157,6 +167,10 @@ class UnlockPage(QWidget):
         """Disable all inputs and buttons while busy."""
         self._busy = busy
         self._refresh()
+
+    def show_cloud(self, name: str) -> None:
+        """Show where the files of this vault are."""
+        self.cloud_label.show_text(f"Stored in: {name}")
 
     def show_note(self, text: str) -> None:
         """Show something that happened before the vault was locked."""
@@ -226,8 +240,7 @@ class SetupPage(QWidget):
             )
         else:
             layout.addWidget(title_label("Create a new vault"))
-        self.folder_label = ElidedLabel("folderLabel")
-        self.folder_label.show_text(f"Vault folder: {folder}")
+        self.folder_label = _folder_label(folder)
         layout.addWidget(self.folder_label)
         form = QFormLayout()
         self.target_box = NeonCombo()

@@ -22,9 +22,12 @@ except ImportError as exc:
 
     raise unittest.SkipTest("PySide6 is missing") from exc
 
+import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
+import noxkeep.gui.start as start_module
 from noxkeep.gui.clipboard import CopyState
 from noxkeep.gui.start import (
     CODE_INFO_TEXT,
@@ -40,6 +43,15 @@ from noxkeep.gui.start import (
 
 app = QApplication.instance() or QApplication([])
 COPIED = "Copied for one minute. Paste it into your password manager now."
+
+
+def setUpModule():
+    """Never look at the vault of whoever runs the tests."""
+    home = tempfile.TemporaryDirectory()
+    unittest.addModuleCleanup(home.cleanup)
+    patcher = patch.dict(os.environ, {"HOME": home.name})
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
 
 
 def widget(page, cls, name):
@@ -76,6 +88,25 @@ class StartPageTests(unittest.TestCase):
         self.assertEqual(
             widget(self.page, QWidget, "folderLabel").text(),
             "Vault folder: /vault",
+        )
+
+    def test_usual_folder_is_not_shown(self):
+        with patch.object(
+            start_module, "usual_folder", lambda: Path("/vault")
+        ):
+            pages = [
+                StartPage(Path("/vault")),
+                SetupPage(Path("/vault"), False),
+                SetupPage(Path("/vault"), True),
+            ]
+        for page in pages:
+            page.show()
+            self.assertFalse(
+                widget(page, QWidget, "folderLabel").isVisible()
+            )
+            page.close()
+        self.assertTrue(
+            widget(self.page, QWidget, "folderLabel").isVisible()
         )
 
     def test_create_and_recover_signals_once(self):
@@ -116,6 +147,21 @@ class UnlockPageTests(unittest.TestCase):
 
     def tearDown(self):
         self.page.close()
+
+    def test_shows_the_cloud_and_not_the_folder(self):
+        page = UnlockPage(Path("/v<b>"))
+        try:
+            label = widget(page, QLabel, "cloudLabel")
+            self.assertEqual(label.text(), "Stored in: …")
+            page.show_cloud("Google Drive")
+            self.assertEqual(label.text(), "Stored in: Google Drive")
+            self.assertEqual(
+                label.toolTip(), "<qt>Vault folder: /v&lt;b&gt;</qt>"
+            )
+            for other in page.findChildren(QLabel):
+                self.assertNotIn("/v<b>", other.text())
+        finally:
+            page.close()
 
     def test_field_and_button_start_disabled(self):
         self.assertEqual(

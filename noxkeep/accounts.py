@@ -345,6 +345,42 @@ def can_renew(target: str) -> bool:
         return False
 
 
+def _kind_name(settings: object) -> str:
+    """Return the usual name of a kind of account, or "" for others."""
+    if not isinstance(settings, dict):
+        return ""
+    if settings.get("type") == GOOGLE.kind:
+        return "Google Drive"
+    if settings.get("type") != ONEDRIVE.kind:
+        return ""
+    return {
+        "personal": "OneDrive Personal",
+        "business": "OneDrive Business",
+        "documentLibrary": "SharePoint",
+    }.get(str(settings.get("drive_type")), "OneDrive")
+
+
+def cloud_name(target: str, control: Control) -> str:
+    """Return how people call the cloud of ``target``.
+
+    The name of the account is added if there are several of this kind, and
+    used alone for other kinds. Options in ``target`` are never returned,
+    because they can hold a password.
+    """
+    account = re.split("[:,]", target, maxsplit=1)[0]
+    if not account:
+        return "the cloud"
+    try:
+        found = json.loads(_output(control, "config", "dump") or "")
+        name = _kind_name(found[account])
+        same = [one for one in found.values() if _kind_name(one) == name]
+    except (RemoteError, ValueError, KeyError, TypeError, AttributeError):
+        return account
+    if not name:
+        return account
+    return name if len(same) == 1 else f"{name} ({account})"
+
+
 def _check_version(control: Control) -> None:
     """Raise if this rclone is known to be too old."""
     text = _output(control, "version") or ""

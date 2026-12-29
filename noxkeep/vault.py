@@ -1888,6 +1888,18 @@ def _read_config(path: Path) -> dict[str, Any]:
     return document
 
 
+def vault_target(folder: Path) -> str | None:
+    """Return the cloud target of a vault, or None if it is not readable.
+
+    This needs no passphrase, so nobody has checked the answer yet: it is
+    only good for showing it.
+    """
+    try:
+        return _read_config(Path(folder) / "config.json")["remote"]
+    except (VaultError, OSError):
+        return None
+
+
 def _read_state(path: Path) -> dict[str, Any]:
     """Read and validate ``state.json``."""
     if not os.path.lexists(path):

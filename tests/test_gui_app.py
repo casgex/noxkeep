@@ -4,6 +4,7 @@ import fcntl
 import functools
 import gc
 import io
+import json
 import os
 import shutil
 import signal
@@ -99,6 +100,7 @@ class WindowTestCase(VaultTestCase):
 
         # Never on the desktop of whoever runs the tests.
         patcher = patch.dict(os.environ, {
+            "HOME": str(self.root / "home"),
             "XDG_CONFIG_HOME": str(self.root / "config"),
             "XDG_RUNTIME_DIR": str(self.root / "run"),
             "DBUS_SESSION_BUS_ADDRESS": f"unix:path={self.root / 'bus'}",
@@ -122,8 +124,9 @@ class WindowTestCase(VaultTestCase):
             window.task.control.cancel()
             window.task.control.skip_clean_up()
             window.task.wait()
-        if window._targets is not None:
-            window._targets.wait()
+        for task in (window._targets, window._cloud):
+            if task is not None:
+                task.wait()
         round_task = window._background._task
         window._background.close(quickly=True)
         if round_task is not None:
@@ -317,6 +320,63 @@ class Setup(WindowTestCase):
         self.assertTrue(page.error_banner.text())
         self.assertTrue(page.passphrase_edit.isEnabled())
         self.assertIsNone(window.vault)
+
+    def set_target(self, target):
+        """Let the vault say that its files are at ``target``."""
+        path = self.vault_dir / "config.json"
+        document = json.loads(path.read_text())
+        document["remote"] = target
+        path.write_text(json.dumps(document))
+
+    def test_unlock_screen_names_the_cloud(self):
+        self.create()
+        window = self.window()
+        label = window.page.cloud_label
+        self.assertEqual(
+            label.text(), "Stored in: a folder on this computer"
+        )
+        (self.root / "rclone.conf").write_text("[mine]\ntype = drive\n")
+        self.set_target("mine:noxkeep")
+        window.show_start()
+        self.assertEqual(window.page.cloud_label.text(), "Stored in: …")
+        self.wait(lambda: window._cloud is None)
+        self.assertEqual(
+            window.page.cloud_label.text(), "Stored in: Google Drive"
+        )
+        for target in ("", ":local:/x"):
+            self.set_target(target)
+            window.show_start()
+            self.assertEqual(
+                window.page.cloud_label.text(), "Stored in: unknown"
+            )
+        (self.vault_dir / "config.json").write_text("{")
+        window.show_start()
+        self.assertEqual(
+            window.page.cloud_label.text(), "Stored in: unknown"
+        )
+
+    def test_late_name_of_another_vault_is_not_shown(self):
+        self.create()
+        self.set_target("mine:noxkeep")
+        go = threading.Event()
+        self.addCleanup(go.set)
+
+        def slow(_target, _control):
+            go.wait(10)
+            return "Wrong"
+
+        with patch.object(app_module, "cloud_name", slow):
+            window = self.window()
+            task = window._cloud
+        self.set_target(str(self.root))
+        window.show_start()
+        go.set()
+        task.wait()
+        QTest.qWait(50)
+        self.assertEqual(
+            window.page.cloud_label.text(),
+            "Stored in: a folder on this computer",
+        )
 
     def test_targets_come_from_rclone(self):
         self.assertEqual(rclone_targets(Control()), [])

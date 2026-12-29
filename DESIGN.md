@@ -275,6 +275,8 @@ Rules for the program that uses it:
 
 Made with PySide6; the rest of Noxkeep does not need it. `text.py` has the texts, `widgets.py` small widgets, `start.py`, `files.py` and `transfer.py` the screens, `task.py` the second thread, `app.py` the main window, `theme.py` and `neon.py` the look, `tray.py` the icon next to the clock, `single.py` one window for each vault. The screens only show things and send signals. Only `app.py` opens the vault, and it does one task at a time.
 
+The unlock screen tells where the files are, for example "Google Drive", so that several vaults can be told apart. The target comes from `config.json`, which nobody has checked before the unlock, and the kind of account from `rclone config dump` in a second thread; only the kind and the name of the account are kept. Options in a target are never shown, because they can hold a password. The path of the vault folder is in the tooltip. The screens for a new vault show it only if it is not the usual one.
+
 Secrets:
 - The passphrase is never saved. The field is emptied when it is sent, except in the form for a new vault, which keeps its fields until the vault is made, so that a mistake can be corrected.
 - Locking drops the `Vault` with the key, the list of files and all screens. A finished task forgets its result at once, because Python can keep the task itself for a long time. The window locks with the menu, when it closes, and after 10 minutes without a key press or mouse movement in it or its dialogs. The clock also runs while the computer sleeps, and it is checked before the first key press or movement after waking, or a click on the icon next to the clock, counts as use. The window never locks during a task; the 10 minutes begin again when the task ends.

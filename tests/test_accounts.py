@@ -807,6 +807,41 @@ class RenewalTests(SignInCase):
                     call()
                 self.assertIsNone(caught.exception.account)
 
+    def test_cloud_name(self):
+        self.write_settings(
+            "[g]\ntype = drive\n"
+            "[p]\ntype = onedrive\ndrive_type = personal\n"
+            "[b1]\ntype = onedrive\ndrive_type = business\n"
+            "[b2]\ntype = onedrive\ndrive_type = business\n"
+            "[s]\ntype = onedrive\ndrive_type = documentLibrary\n"
+            "[o]\ntype = onedrive\n"
+            "[box]\ntype = dropbox\n[odd]\nx = y\n"
+        )
+        for target, expected in (
+            ("g:noxkeep", "Google Drive"),
+            ("g,scope=drive:noxkeep", "Google Drive"),
+            ("p:", "OneDrive Personal"),
+            ("b1:noxkeep", "OneDrive Business (b1)"),
+            ("b2:noxkeep", "OneDrive Business (b2)"),
+            ("s:noxkeep", "SharePoint"),
+            ("o:noxkeep", "OneDrive"),
+            ("box:noxkeep", "box"),
+            ("odd:noxkeep", "odd"),
+            ("missing:noxkeep", "missing"),
+            ("missing,pass=secret:noxkeep", "missing"),
+            (":s3,secret_access_key=secret:noxkeep", "the cloud"),
+        ):
+            with self.subTest(target):
+                self.assertEqual(
+                    accounts.cloud_name(target, Control()), expected
+                )
+        self.write_settings("RCLONE_ENCRYPT_V0:\nabc\n")
+        self.assertEqual(accounts.cloud_name("g:x", Control()), "g")
+
+    def test_cloud_name_without_rclone(self):
+        with patch.dict(os.environ, {"PATH": str(self.root / "none")}):
+            self.assertEqual(accounts.cloud_name("g:x", Control()), "g")
+
     def test_can_renew(self):
         self.write_settings(
             self.before + "[box]\ntype = dropbox\n[odd]\nx = y\n"

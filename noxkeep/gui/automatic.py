@@ -1,6 +1,5 @@
 """Automatic uploads screen."""
 
-import html
 from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
@@ -24,12 +23,8 @@ from noxkeep.gui.widgets import (
     narrow_column,
     plain_label,
     title_label,
+    tool_tip,
 )
-
-
-def _tool_tip(text: str) -> str:
-    """Return ``text`` so that Qt shows it as it is, never as HTML."""
-    return f"<qt>{html.escape(text)}</qt>"
 
 
 class AutomaticPage(QWidget):
@@ -161,7 +156,7 @@ class AutomaticPage(QWidget):
             item = QTreeWidgetItem()
             text = escape_text(str(folder))
             item.setText(0, text)
-            item.setToolTip(0, _tool_tip(text))
+            item.setToolTip(0, tool_tip(str(folder)))
             item.setData(0, Qt.ItemDataRole.UserRole, folder)
             self._set_state(item, state, anyway)
             self.foldersView.addTopLevelItem(item)
@@ -176,7 +171,7 @@ class AutomaticPage(QWidget):
         """Show the state of one folder."""
         text = escape_text(state)
         item.setText(1, text)
-        item.setToolTip(1, _tool_tip(text))
+        item.setToolTip(1, tool_tip(state))
         item.setData(0, Qt.ItemDataRole.UserRole + 1, anyway)
 
     def _first_question(self) -> Path | None:

@@ -17,6 +17,7 @@ The details of using Noxkeep. Start with [Set up Noxkeep](../README.md#set-up-no
 
 How to install and open it: [Set up Noxkeep](../README.md#set-up-noxkeep). It uses the same vault as the commands, `~/.local/share/noxkeep`. `--vault FOLDER` chooses another one. Noxkeep was called CloudVault before; a vault from that time stays in `~/.local/share/cloudvault` and is found there.
 
+- The unlock screen shows where the files of this vault are, for example Google Drive. Rest the mouse on that line to see the vault folder on this computer.
 - Drag files or folders into the window, or press Upload. Several things are uploaded together, and Cancel undoes all of them.
 - Upload puts things at the top of the vault. To put them into a folder, drag them onto it (it lights up), or right-click it and choose Upload here…
 - A file or folder with a name that is already in that place replaces or updates that one, even if it comes from another place. The upload screen shows this before it starts.
