@@ -229,6 +229,31 @@ class ConnectPageTests(unittest.TestCase):
                     ]
                     self.assertEqual(tops, sorted(set(tops)))
 
+    def test_back_is_at_the_bottom_away_from_the_choices(self):
+        self.page.resize(900, 620)
+        self.step2()
+        for view, back, above in (
+            (0, "backButton", "googleLabel"),
+            (3, "idBackButton", "nextButton"),
+            (4, "apiBackButton", "signInButton"),
+            (5, "renewBackButton", "renewButton"),
+        ):
+            with self.subTest(view=view):
+                self.views().setCurrentIndex(view)
+                QApplication.processEvents()
+                top, bottom = (
+                    found.mapTo(self.page, QPoint(0, edge)).y()
+                    for found, edge in (
+                        (self.page.findChild(QWidget, back), 0),
+                        (self.page.findChild(QWidget, back),
+                         self.page.findChild(QWidget, back).height()),
+                    )
+                )
+                other = self.page.findChild(QWidget, above)
+                end = other.mapTo(self.page, QPoint(0, other.height())).y()
+                self.assertGreater(top - end, 24)
+                self.assertLess(self.page.height() - bottom, 40)
+
     def test_texts_name_the_buttons_of_google(self):
         for text, words in (
             (connect.NEW_ID, ("Desktop app", "Continue", "Never delete")),

@@ -1242,7 +1242,8 @@ class Connect(WindowTestCase):
             self.press(window, "connectButton")
             self.press(window, "googleButton")
             self.assertEqual(
-                "Use the ID that made" in self.text(window, "idLabel"), recover
+                "Use the ID that made" in self.text(window, "idStepsLabel"),
+                recover,
             )
 
     def test_long_time_at_the_sign_in_page(self):

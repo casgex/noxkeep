@@ -29,34 +29,25 @@ API_PAGE = (
 )
 NEW_ID = """Step 1 of 2: make your own ID
 
-Google wants to know which program asks for access. An open source program \
-may not bring an ID along, so everybody makes their own, once. Never delete \
-it: rclone finds your vault only with the ID that made it.
-
-1. Open Google's page and sign in with the account whose Drive you want to \
-use. Only this account can use the ID.
-2. Choose to create a new project, and "Desktop app" as the type of the \
-application.
+1. Open Google's page and sign in with the account you want to use.
+2. Create a new project and choose "Desktop app".
 3. Read the terms. If you agree, accept them and press "Continue".
-4. Google shows a client ID and a client secret. Copy both into the fields \
-below. Google shows the whole secret only this once."""
+4. Copy the client ID and secret into the fields below. Google shows the \
+secret only once.
+
+Never delete this ID: your vault cannot be found without it."""
 OLD_ID = """Step 1 of 2: the ID of your vault
 
-Use the ID that made the vault. rclone cannot find the vault with another ID.
-
-1. Open Google's page and sign in with the account that has the vault. \
-Choose the project of the ID at the top.
-2. Open the ID and copy the client ID into the field below.
-3. Fill in the client secret too. If you do not have it any more, press \
-"Add secret" at Google and copy the new one."""
+1. Open Google's page and sign in with the account that has the vault.
+2. Choose your project at the top. Use the ID that made the vault; no other \
+ID can find it.
+3. Copy the client ID and secret into the fields below. If the secret is \
+lost, press "Add secret" at Google."""
 API = """Step 2 of 2: switch on the Google Drive API
 
-Without it, your ID cannot be used for Google Drive. If it is switched on \
-already, just sign in.
-
-1. Open Google's page. Check that it shows the project from step 1; if not, \
-choose it there.
-2. Press "Enable". If Google shows "Next" first, press that before.
+1. Open Google's page and check that it shows your project from step 1.
+2. Press "Enable", or "Next" first if Google shows it. If it is on already, \
+go on.
 3. Come back to this window and sign in."""
 RENEW = """The sign-in to your cloud account {account} has ended. \
 Your files in the cloud are still there.
@@ -117,14 +108,14 @@ class ConnectPage(QWidget):
         self._url = ""
         self._blocked = False
         self._origin = 0
-        layout = narrow_column(self)
+        layout = narrow_column(self, fill=True)
         self.title = title_label("Connect a cloud account")
         layout.addWidget(self.title)
         self.error_banner = Banner("error", "errorBanner")
         layout.addWidget(self.error_banner)
         self.views = QStackedWidget()
         self.views.setObjectName("views")
-        layout.addWidget(self.views)
+        layout.addWidget(self.views, 1)
         self._build_choice()
         self._build_waiting()
         self._build_drives()
@@ -163,9 +154,9 @@ class ConnectPage(QWidget):
                 "googleLabel",
             )
         )
+        layout.addStretch(1)
         self.back_button = button("Back", "backButton")
         layout.addWidget(self.back_button)
-        layout.addStretch(1)
         self.onedrive_button.clicked.connect(self._start_onedrive)
         self.google_button.clicked.connect(self._show_id)
         self.back_button.clicked.connect(self.back_wanted.emit)
@@ -273,9 +264,9 @@ class ConnectPage(QWidget):
         self.next_button = button("Next", "nextButton")
         self.next_button.setEnabled(False)
         layout.addWidget(self.next_button)
+        layout.addStretch(1)
         self.id_back_button = button("Back", "idBackButton")
         layout.addWidget(self.id_back_button)
-        layout.addStretch(1)
         self.id_page_button.clicked.connect(self._open_id_page)
         self.client_id_edit.textChanged.connect(self._refresh_next)
         self.client_secret_edit.textChanged.connect(
@@ -301,9 +292,9 @@ class ConnectPage(QWidget):
         )
         self.sign_in_button = button("Sign in", "signInButton")
         layout.addWidget(self.sign_in_button)
+        layout.addStretch(1)
         self.api_back_button = button("Back", "apiBackButton")
         layout.addWidget(self.api_back_button)
-        layout.addStretch(1)
         self.api_page_button.clicked.connect(self._open_api_page)
         self.sign_in_button.clicked.connect(self._sign_in_google)
         self.api_back_button.clicked.connect(self._back_to_id)
@@ -318,9 +309,9 @@ class ConnectPage(QWidget):
         layout.addWidget(self.renew_label)
         self.renew_button = button("Sign in again", "renewButton")
         layout.addWidget(self.renew_button)
+        layout.addStretch(1)
         self.renew_back_button = button("Back", "renewBackButton")
         layout.addWidget(self.renew_back_button)
-        layout.addStretch(1)
         self.renew_button.clicked.connect(self._renew)
         self.renew_back_button.clicked.connect(self.back_wanted.emit)
         self.views.addWidget(page)
