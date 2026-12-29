@@ -163,7 +163,7 @@ In the window, choose "Create a new vault" or "Open an existing vault with its r
 
 The commands use the same accounts. Without the window, run `rclone config` in a terminal, make a new remote of the type Microsoft OneDrive, leave the client ID and secret empty, and sign in through the browser.
 
-- rclone gets access to all files in your OneDrive, not only to those of Noxkeep. You can take the access back in your Microsoft account. If you cancel in the window, also close the sign-in page in the browser; if you had agreed there already, take the access back too.
+- rclone, the program that Noxkeep uses for the transfer, gets access to all files in your OneDrive. Noxkeep only uses the folder you choose for the vault; an [import](#import-from-the-cloud) also lists and reads your other files, but never changes them. You can take the access back in your Microsoft account. If you cancel in the window, also close the sign-in page in the browser; if you had agreed there already, take the access back too.
 - rclone keeps the access in its configuration file, usually `~/.config/rclone/rclone.conf`. Never share that file.
 - The sign-in ends if rclone is not used for 90 days. See [Sign in again](#sign-in-again).
 - Files that an upload replaces go to the recycle bin of OneDrive. They are encrypted, but can use space until OneDrive empties it.

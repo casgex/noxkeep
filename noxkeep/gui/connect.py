@@ -138,28 +138,19 @@ class ConnectPage(QWidget):
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 0, 0, 0)
-        intro = "\n\n".join(
-            [
-                "You sign in to your cloud in your browser. "
+        layout.addWidget(
+            plain_label(
+                "You sign in with your browser. "
                 "Noxkeep never sees your password.",
-                "rclone is the program that Noxkeep uses "
-                "for the transfer. It keeps the access in "
-                "its settings on this computer. You can "
-                "take the access back at any time in your "
-                "Microsoft or Google account. With Google, "
-                "Noxkeep may then not find your vault any "
-                "more.",
-            ]
+                "introLabel",
+            )
         )
-        layout.addWidget(plain_label(intro, "introLabel"))
         self.onedrive_button = button("OneDrive", "onedriveButton")
         layout.addWidget(self.onedrive_button)
         layout.addWidget(
             plain_label(
-                "Ready after one sign-in. Microsoft asks if "
-                "rclone may read and change all files in "
-                "your OneDrive. Noxkeep only uses the "
-                "folder you choose for the vault.",
+                "Quick: just sign in. Microsoft calls Noxkeep's "
+                "helper \"rclone\".",
                 "onedriveLabel",
             )
         )
@@ -167,9 +158,8 @@ class ConnectPage(QWidget):
         layout.addWidget(self.google_button)
         layout.addWidget(
             plain_label(
-                "Needs an ID of your own from Google first; "
-                "the next pages show how. rclone can then "
-                "only reach files that it created itself.",
+                "Takes longer: you first make an ID at Google, "
+                "step by step.",
                 "googleLabel",
             )
         )

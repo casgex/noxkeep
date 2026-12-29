@@ -35,23 +35,13 @@ def widget(page, cls, name):
 
 
 INTRO = (
-    "You sign in to your cloud in your browser. Noxkeep never "
-    "sees your password.\n\n"
-    "rclone is the program that Noxkeep uses for the transfer. "
-    "It keeps the access in its settings on this computer. You can "
-    "take the access back at any time in your Microsoft or Google "
-    "account. With Google, Noxkeep may then not find your vault "
-    "any more."
+    "You sign in with your browser. Noxkeep never sees your password."
 )
 ONEDRIVE_LABEL = (
-    "Ready after one sign-in. Microsoft asks if rclone may read and "
-    "change all files in your OneDrive. Noxkeep only uses the "
-    "folder you choose for the vault."
+    "Quick: just sign in. Microsoft calls Noxkeep's helper \"rclone\"."
 )
 GOOGLE_LABEL = (
-    "Needs an ID of your own from Google first; the next pages "
-    "show how. rclone can then only reach files that it created "
-    "itself."
+    "Takes longer: you first make an ID at Google, step by step."
 )
 GOOGLE_WAIT_TEXT = (
     "Your browser opens now. Sign in there and agree. Then come "
