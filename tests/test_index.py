@@ -6,7 +6,9 @@ import re
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
+import noxkeep.index as index_module
 from noxkeep.container import decrypt_file, encrypt_file
 from noxkeep.errors import (
     FormatError,
@@ -1006,6 +1008,19 @@ class IndexFileTestCase(unittest.TestCase):
         with self.assertRaises(FormatError):
             write_index(bad, self.root / "bad.cvlt", MASTER_KEY, self.work)
         self.assert_work_empty()
+
+    def test_an_index_that_could_not_be_read_is_not_written(self):
+        index = self.sample_index()
+        size = len(to_bytes(index))
+        target = self.root / "index.cvlt"
+        with patch.object(index_module, "_MAX_INDEX_SIZE", size - 1):
+            with self.assertRaisesRegex(FormatError, "too large"):
+                write_index(index, target, MASTER_KEY, self.work)
+        self.assertFalse(target.exists())
+        self.assertEqual(list(self.work.iterdir()), [])
+        with patch.object(index_module, "_MAX_INDEX_SIZE", size):
+            write_index(index, target, MASTER_KEY, self.work)
+            read_index(target, MASTER_KEY, self.work)
 
     def test_read_ordinary_encrypted_file_refused(self):
         plain = self.root / "plain.txt"

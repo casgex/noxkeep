@@ -1,6 +1,7 @@
 """Vault operations for Noxkeep: create, recover, open, upload."""
 
 import contextlib
+import copy
 import errno
 import fcntl
 import json
@@ -10,11 +11,23 @@ import shutil
 import stat
 import tempfile
 import time
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Collection, Iterable, Iterator
+from queue import Empty, SimpleQueue
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Collection,
+    Iterable,
+    Iterator,
+    Sequence,
+)
 
 from noxkeep._files import (
+    _NO_SPACE,
+    _SPARE_BYTES,
     TEMP_PREFIX,
     finish_temp_file,
     hold_interrupts,
@@ -30,7 +43,7 @@ from noxkeep.container import (
     max_encrypted_size,
     read_metadata,
 )
-from noxkeep.control import Control
+from noxkeep.control import Control, Progress
 from noxkeep.errors import (
     AccessEndedError,
     CancelledError,
@@ -64,6 +77,10 @@ from noxkeep.keys import (
 )
 from noxkeep.remote import Remote
 
+if TYPE_CHECKING:
+    from noxkeep._rclone import _Rclone
+    from noxkeep.source import CloudFile, CloudSource
+
 _MAX_JSON_SIZE = 64 * 1024
 _RECORD_NAME = "uploaded.json"
 _MAX_RECORD_SIZE = 1024**3
@@ -76,7 +93,7 @@ _HEX_DIGITS = frozenset("0123456789abcdef")
 _TEMP_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_")
 _INDEX_RE = re.compile(r"([0-9]{12})\.cvlt")
 _DAY_NS = 86_400 * 1_000_000_000
-# An automatic upload saves what it has sent after this time.
+# Automatic uploads and imports save what they have sent after this time.
 _PART_SECONDS = 300
 # When so many files have changed, they may have been damaged.
 _MANY_LEAST = 20
@@ -84,25 +101,34 @@ _MANY_SHARE = 4
 _MANY_ALWAYS = 500
 # So many files in a row may be refused by a cloud that answers.
 _REFUSED_IN_ROW = 10
+# So many files in a row may be impossible to fetch or encrypt. The next
+# import begins with the same ones, so it must be able to get past them.
+_UNREADABLE_IN_ROW = 100
+# An import handles so many files at the same time, with together so many
+# readable bytes, or one bigger file alone.
+_FILES_AT_ONCE = 8
+_BYTES_AT_ONCE = 256 * 1024**2
+# Linux refuses paths of 4096 bytes; the folder of a restore needs a few.
+_IMPORT_PATH_MAX = 4000
 
 
 @dataclass
 class Report:
-    """Result of an upload or restore."""
+    """Result of an upload, import or restore."""
 
     done: list[str]
     skipped: list[tuple[str, str]]
     failed: list[tuple[str, str]]
     unchanged: list[str] = field(default_factory=list)
-    # Created folders that were restored or deleted.
+    # Created folders that were restored, deleted or imported.
     folders: list[str] = field(default_factory=list)
     # Why a restore could not go on, if the access to the cloud ended.
     access_ended: AccessEndedError | None = None
-    # Whether an automatic upload has more files to send.
+    # Whether an automatic upload or an import has more files to send.
     more: bool = False
     # How many files the cloud did not take, although it answers.
     refused: int = 0
-    # Whether an automatic upload ended early because of these.
+    # Whether it ended early because too many files in a row failed.
     stopped: bool = False
 
 
@@ -116,6 +142,22 @@ class _Automatic:
     many: bool
     # Stored names to try last, because the cloud refused them before.
     last: Collection[str]
+
+
+@dataclass
+class _Job:
+    """One file of an import, on its way through its own thread."""
+
+    position: int
+    file: "CloudFile"
+    # Only for this file: the one of the import belongs to its thread.
+    control: Control
+    latest: Progress | None = None
+    future: Future[None] | None = None
+    # Set by the thread; with an id, something may be in the cloud.
+    object_id: str = ""
+    sent_size: int = 0
+    entry: IndexEntry | None = None
 
 
 @dataclass(frozen=True)
@@ -143,6 +185,7 @@ class _NewestIndex:
     index_id: str
     highest: int
     unreadable: tuple[tuple[int, str | None], ...]
+    names: tuple[str, ...]
 
 
 def _resolve(path: Path | str) -> Path:
@@ -262,6 +305,28 @@ class Vault:
                 _Automatic(frozenset(leave), many, frozenset(last)),
             )
 
+    def import_part(
+        self,
+        source: "CloudSource",
+        files: "Sequence[CloudFile]",
+        folders: Iterable[str] = (),
+        *,
+        control: Control | None = None,
+    ) -> Report:
+        """Import readable files of the cloud for some minutes; save them.
+
+        Takes ``files``, which are sorted by path as in ``CloudListing``,
+        in order; each one taken is in ``done``, ``unchanged`` or
+        ``failed`` of the report. If ``more`` is set, call
+        it again with the rest. Nothing in the vault is ever replaced.
+        ``folders`` are created; those that cannot be are in ``skipped``.
+        """
+        # One running rclone is enough for both.
+        local = self.remote.local_path is not None
+        rclone = None if local else source.rclone
+        with self._locked(control, rclone) as ctl:
+            return self._import_locked(source, files, folders, ctl)
+
     def another(self) -> "Vault":
         """Return the same vault for use in another thread."""
         return Vault(
@@ -317,11 +382,14 @@ class Vault:
 
     @contextlib.contextmanager
     def _locked(
-        self, control: Control | None = None
+        self,
+        control: Control | None = None,
+        rclone: "_Rclone | None" = None,
     ) -> Iterator[Control]:
         """Hold the vault lock and empty ``work/`` for one operation.
 
         Gives ``control``, or one that nobody can cancel if it is None.
+        With a ``control`` or a running ``rclone``, one rclone does all.
         """
         ctl = control if control is not None else Control()
         ctl.begin()
@@ -344,7 +412,11 @@ class Vault:
             try:
                 self._empty_work(self.folder / "work")
                 self.warnings = []
-                yield ctl
+                if control is None and rclone is None:
+                    yield ctl
+                else:
+                    with self.remote.connected(rclone):
+                        yield ctl
             finally:
                 self.remote.control = None
         except CancelledError:
@@ -422,19 +494,7 @@ class Vault:
         parent_paths = _all_folders(index)
         kept: list[tuple[Path, str]] = []
         for src_path, stored in candidates:
-            other: str | None = None
-            prefix = ""
-            for part in stored.split("/")[:-1]:
-                prefix = part if not prefix else prefix + "/" + part
-                if prefix in index.files:
-                    other = prefix
-                    break
-            if other is None and stored in parent_paths:
-                other = stored + "/"
-                for existing in sorted(index.files):
-                    if existing.startswith(other):
-                        other = existing
-                        break
+            other = _clash(stored, index.files, parent_paths)
             if other is None:
                 kept.append((src_path, stored))
             else:
@@ -610,6 +670,267 @@ class Vault:
             more=more, refused=len(refused), stopped=stopped,
         )
 
+    def _import_locked(
+        self,
+        source: "CloudSource",
+        files: "Sequence[CloudFile]",
+        folders: Iterable[str],
+        ctl: Control,
+    ) -> Report:
+        """Import files inside the lock."""
+        ctl.step("reading")
+        work = self.folder / "work"
+        # The files that were handled, by their position in ``files``.
+        done: dict[int, _Job] = {}
+        unchanged: dict[int, str] = {}
+        failed: dict[int, str] = {}
+        seen: set[str] = set()
+        jobs: list[_Job] = []
+        under_way: list[_Job] = []
+        # Those that are ready, in this order.
+        ready: SimpleQueue[_Job] = SimpleQueue()
+        # Objects that the cloud refused, which may be there in part.
+        refused: list[str] = []
+        refused_in_row = unreadable_in_row = position = 0
+        more = stopped = sending_index = False
+        # For what is asked while the index is read.
+        early = Control()
+        early.begin()
+
+        def begun() -> None:
+            nonlocal sending_index
+            sending_index = True
+
+        try:
+            with ThreadPoolExecutor(_FILES_AT_ONCE) as pool:
+                try:
+                    if files:
+                        pool.submit(source.look_up, files[0], early)
+                    sizes = pool.submit(
+                        self._remote_for(early).sizes, "objects"
+                    )
+                    newest = self._read_newest_index()
+                    index = newest.index
+                    self._refuse_unknown_indexes(newest)
+                    while not sizes.done():
+                        ctl.check()
+                        wait([sizes], 0.1)
+                    broken_paths = self._broken_paths(index, sizes.result())
+                    if broken_paths:
+                        # The index can be newer than the sizes.
+                        broken_paths = self._broken_paths(index)
+                    record = self._usable_record()
+                    new_files = dict(index.files)
+                    known_folders = _all_folders(index)
+                    new_folders, skipped = _new_folders(
+                        folders,
+                        known_folders,
+                        {*index.files, *(file.path for file in files)},
+                    )
+                    known_folders |= _above(new_folders).union(new_folders)
+                    ctl.plan(
+                        len(files), sum(max(file.size, 0) for file in files)
+                    )
+                    part_ends = time.monotonic() + _PART_SECONDS
+                    while True:
+                        while position < len(files) and not stopped:
+                            file = files[position]
+                            path = file.path
+                            twice = path in seen
+                            # The next part would not know that it was here
+                            # before.
+                            if (
+                                done
+                                and not twice
+                                and time.monotonic() >= part_ends
+                            ):
+                                more = True
+                                break
+                            if under_way and _must_wait(
+                                file, [job.file for job in under_way], work
+                            ):
+                                break
+                            seen.add(path)
+                            size = max(file.size, 0)
+                            entry = new_files.get(path)
+                            if (
+                                entry
+                                and not twice
+                                and path not in broken_paths
+                                and _is_imported(file, entry)
+                            ):
+                                unchanged[position] = path
+                                ctl.check()
+                                ctl.count_file(size)
+                            elif problem := _import_problem(
+                                file, twice, broken_paths, new_files,
+                                known_folders, work,
+                            ):
+                                failed[position] = problem
+                                ctl.check()
+                                ctl.count_file(size)
+                            else:
+                                job = _new_job(position, file)
+                                jobs.append(job)
+                                under_way.append(job)
+                                job.future = pool.submit(
+                                    self._import_file, source, job
+                                )
+                                job.future.add_done_callback(
+                                    lambda _done, job=job: ready.put(job)
+                                )
+                            position += 1
+                        if not under_way:
+                            break
+                        ctl.under_way([job.latest for job in under_way])
+                        try:
+                            job = ready.get(timeout=0.1)
+                        except Empty:
+                            continue
+                        under_way.remove(job)
+                        path = job.file.path
+                        try:
+                            job.future.result()
+                        except (
+                            RemoteError,
+                            SourceChangedError,
+                            UnsafePathError,
+                            ValueError,
+                            OSError,
+                            FormatError,
+                        ) as exc:
+                            if isinstance(
+                                exc, RemoteError
+                            ) and not self._still_answers(exc):
+                                raise
+                            failed[job.position] = _reason(exc)
+                            if job.object_id:
+                                refused.append(job.object_id)
+                                refused_in_row += 1
+                            else:
+                                unreadable_in_row += 1
+                            if (
+                                refused_in_row >= _REFUSED_IN_ROW
+                                or unreadable_in_row >= _UNREADABLE_IN_ROW
+                            ):
+                                stopped = True
+                        else:
+                            refused_in_row = unreadable_in_row = 0
+                            done[job.position] = job
+                            new_files[path] = job.entry
+                            known_folders.update(_parents(path))
+                        ctl.count_file(max(job.file.size, 0))
+                finally:
+                    # The end of the pool waits for all that still runs.
+                    early.cancel()
+                    for job in under_way:
+                        job.control.cancel()
+            for job in self._not_arrived(list(done.values())):
+                del done[job.position], new_files[job.file.path]
+                failed[job.position] = "uploaded file has the wrong size"
+                refused.append(job.object_id)
+            if done or new_folders:
+                new_index = self._send_index(
+                    newest, new_files, {*index.folders, *new_folders},
+                    record, ctl, begun,
+                )
+                ctl.start_deleting()
+                self._delete_old_indexes(index, new_index, ctl, newest.names)
+            else:
+                ctl.commit()
+            self._delete_refused(refused, ctl)
+            self._add_broken_warnings(broken_paths, [])
+        except BaseException as exc:
+            if sending_index:
+                exc.add_note(
+                    "the last files may already be in the vault; "
+                    "read the list again"
+                )
+            try:
+                ctl.clean_up()
+            finally:
+                if not sending_index:
+                    self._delete_together(
+                        [job.object_id for job in jobs if job.object_id], ctl
+                    )
+            raise
+        return Report(
+            [files[number].path for number in sorted(done)],
+            skipped,
+            [
+                (files[number].path, failed[number])
+                for number in sorted(failed)
+            ],
+            [unchanged[number] for number in sorted(unchanged)],
+            folders=new_folders,
+            more=more, refused=len(refused), stopped=stopped,
+        )
+
+    def _import_file(self, source: "CloudSource", job: _Job) -> None:
+        """Fetch, encrypt and send one file, in a thread of its own."""
+        file = job.file
+        work = self.folder / "work"
+        local = work / f"import-{job.position}.cvlt"
+        size = max(file.size, 0)
+        job.control.check()
+        try:
+            # The readable copy goes with its folder, always.
+            with tempfile.TemporaryDirectory(dir=work) as private:
+                readable = Path(private) / "file"
+                source.fetch(
+                    file, readable, job.control.advance, job.control
+                )
+                # Small files are fetched before a first report.
+                job.control.advance(size)
+                size = os.lstat(readable).st_size
+                if not _has_space(work, max_encrypted_size(size)):
+                    raise OSError(errno.ENOSPC, _NO_SPACE)
+                job.control.step("encrypting", size)
+                meta, _observed = encrypt_file_observed(
+                    readable,
+                    local,
+                    self.master_key,
+                    file.path,
+                    on_bytes=job.control.advance,
+                )
+            object_id = file_id(local)
+            job.sent_size = os.stat(local).st_size
+            job.entry = IndexEntry(
+                path=file.path,
+                object_id=object_id,
+                size=meta.size,
+                mtime_ns=meta.mtime_ns,
+            )
+            job.control.step("sending", job.sent_size)
+            job.object_id = object_id
+            # The sizes of all files are looked at together, at the end.
+            self._remote_for(job.control).upload(
+                local, f"objects/{object_id}.cvlt", check=False
+            )
+        finally:
+            with contextlib.suppress(OSError):
+                os.unlink(local)
+
+    def _remote_for(self, control: Control) -> Remote:
+        """Return the target for use in another thread, with its control."""
+        remote = copy.copy(self.remote)
+        remote.control = control
+        return remote
+
+    def _not_arrived(self, jobs: list[_Job]) -> list[_Job]:
+        """Return those whose object is not whole in the cloud."""
+        if not jobs:
+            return []
+        sizes = self.remote.sizes("objects")
+        return [
+            job
+            for job in jobs
+            if sizes.get(f"{job.object_id}.cvlt") != job.sent_size
+            # The list of a cloud can be a moment behind.
+            and self.remote.size(f"objects/{job.object_id}.cvlt")
+            != job.sent_size
+        ]
+
     def _still_answers(self, exc: BaseException) -> bool:
         """Return whether only one file was refused, not everything."""
         if not isinstance(exc, RemoteError) or isinstance(
@@ -618,6 +939,9 @@ class Vault:
             return False
         try:
             return bool(self.remote.names("index"))
+        except AccessEndedError:
+            # Better than the first error: the user can sign in again.
+            raise
         except RemoteError:
             return False
 
@@ -1016,13 +1340,21 @@ class Vault:
         self._delete_old_indexes(old_index, new_index, ctl)
 
     def _delete_old_indexes(
-        self, old_index: Index, new_index: Index, ctl: Control
+        self,
+        old_index: Index,
+        new_index: Index,
+        ctl: Control,
+        names: Iterable[str] | None = None,
     ) -> None:
-        """Delete the indexes older than ``old_index``, with warnings."""
+        """Delete the indexes older than ``old_index``, with warnings.
+
+        ``names`` are those in the cloud, if they are known already.
+        """
         if ctl.clean_up_skipped:
             return
         try:
-            names = self.remote.names("index")
+            if names is None:
+                names = self.remote.names("index")
         except RemoteError as exc:
             self.warnings.append(
                 f"failed to list indexes for clean-up: {_reason(exc)}"
@@ -1371,14 +1703,21 @@ class Vault:
                 index_id=index_id,
                 highest=highest,
                 unreadable=tuple(unreadable),
+                names=tuple(names),
             )
         if first_error is not None:
             raise first_error
         raise VaultStateError("no readable index in the cloud")
 
-    def _broken_paths(self, index: Index) -> dict[str, str]:
-        """Return ``{stored path: reason}`` for broken objects, sorted."""
-        sizes = self.remote.sizes("objects")
+    def _broken_paths(
+        self, index: Index, sizes: dict[str, int] | None = None
+    ) -> dict[str, str]:
+        """Return ``{stored path: reason}`` for broken objects, sorted.
+
+        ``sizes`` are those of the objects, if they are known already.
+        """
+        if sizes is None:
+            sizes = self.remote.sizes("objects")
         broken: dict[str, str] = {}
         for entry in sorted(index.files.values(), key=lambda e: e.path):
             name = f"{entry.object_id}.cvlt"
@@ -1426,6 +1765,130 @@ def _above(paths: Iterable[str]) -> set[str]:
 def _all_folders(index: Index) -> set[str]:
     """Return every folder, created or only above something."""
     return _above((*index.files, *index.folders)).union(index.folders)
+
+
+def _clash(
+    path: str, files: Collection[str], folders: Collection[str]
+) -> str | None:
+    """Return what is in the way of a file at ``path``, if anything."""
+    for parent in _parents(path):
+        if parent in files:
+            return parent
+    if path not in folders:
+        return None
+    below = path + "/"
+    return min((p for p in files if p.startswith(below)), default=below)
+
+
+def _check_import_path(path: str) -> None:
+    """Refuse a path that could not be restored."""
+    check_folder_path(path)
+    if len(os.fsencode(path)) > _IMPORT_PATH_MAX:
+        raise ValueError("the path is too long")
+
+
+def _new_folders(
+    folders: Iterable[str], known: set[str], files: set[str]
+) -> tuple[list[str], list[tuple[str, str]]]:
+    """Return the folders to create, and why others cannot be."""
+    new: list[str] = []
+    skipped: list[tuple[str, str]] = []
+    for path in sorted(set(folders) - known):
+        try:
+            _check_import_path(path)
+        except (ValueError, UnsafePathError) as exc:
+            skipped.append((path, _reason(exc)))
+            continue
+        if files.isdisjoint((*_parents(path), path)):
+            new.append(path)
+        else:
+            skipped.append((path, "a file has this name"))
+    return new, skipped
+
+
+def _is_imported(file: "CloudFile", entry: IndexEntry) -> bool:
+    """Return whether the vault has this file of the cloud already."""
+    if file.mtime_ns == 0:
+        return file.size == entry.size
+    return (
+        file.size in (-1, entry.size)
+        and abs(file.mtime_ns - entry.mtime_ns) < 1_000_000_000
+    )
+
+
+def _has_space(work: Path, size: int) -> bool:
+    """Return whether ``size`` more bytes fit on the disk of ``work``."""
+    return shutil.disk_usage(work).free >= size + _SPARE_BYTES
+
+
+def _new_job(position: int, file: "CloudFile") -> _Job:
+    """Return the job for one file, ready for its thread."""
+
+    def report(progress: Progress) -> None:
+        """Keep the newest progress for the thread of the import."""
+        job.latest = progress
+
+    job = _Job(position, file, Control(report))
+    size = max(file.size, 0)
+    job.control.begin()
+    job.control.plan(1, size)
+    job.control.start_file(file.path, size)
+    job.control.step("fetching", size)
+    return job
+
+
+def _needed_space(file: "CloudFile") -> int:
+    """Return the space for the readable and the encrypted copy."""
+    size = max(file.size, 0)
+    return size + max_encrypted_size(size)
+
+
+def _must_wait(
+    file: "CloudFile", under_way: "list[CloudFile]", work: Path
+) -> bool:
+    """Return whether ``file`` cannot be handled together with these."""
+    paths = [other.path for other in under_way]
+    together = [file, *under_way]
+    return (
+        len(under_way) >= _FILES_AT_ONCE
+        # A size that the cloud does not tell can be big.
+        or any(one.size < 0 for one in together)
+        or sum(one.size for one in together) > _BYTES_AT_ONCE
+        # Only if the other one fails, this one can be imported.
+        or _clash(file.path, paths, _above(paths)) is not None
+        or not _has_space(work, sum(_needed_space(one) for one in together))
+    )
+
+
+def _import_problem(
+    file: "CloudFile",
+    twice: bool,
+    broken: Collection[str],
+    files: Collection[str],
+    folders: Collection[str],
+    work: Path,
+) -> str | None:
+    """Return why a file of the cloud cannot be put into the vault."""
+    if twice:
+        return "the cloud has two files with this name"
+    if file.path in broken:
+        return (
+            "its copy in the vault is damaged; delete it there and import "
+            "again"
+        )
+    if file.path in files:
+        return "the vault already has another file with this name"
+    try:
+        _check_import_path(file.path)
+    except (ValueError, UnsafePathError) as exc:
+        return _reason(exc)
+    other = _clash(file.path, files, folders)
+    if other is not None:
+        return f'the vault already has "{other}" there; rename one of them'
+    # For a moment the readable and the encrypted copy are both there.
+    if not _has_space(work, _needed_space(file)):
+        return _NO_SPACE
+    return None
 
 
 def _listing(index: Index) -> Listing:
@@ -1488,7 +1951,11 @@ def _controlled(
     ctl.begin()
     target.control = control
     try:
-        yield ctl
+        with (
+            contextlib.nullcontext() if control is None
+            else target.connected()
+        ):
+            yield ctl
     except CancelledError:
         raise
     except Exception as exc:

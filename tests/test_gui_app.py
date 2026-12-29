@@ -47,6 +47,7 @@ import noxkeep.accounts as accounts
 import noxkeep.gui.app as app_module
 import noxkeep.gui.connect as connect_module
 import noxkeep.vault as vault_module
+from noxkeep.automatic import Settings
 from noxkeep.control import Control
 from noxkeep.errors import AccessEndedError, RemoteError
 from noxkeep.gui.app import MainWindow
@@ -1360,6 +1361,40 @@ class Connect(WindowTestCase):
                 self.press(window, "unlockButton")
                 self.wait_page(window, FilesPage)
                 self.wait(lambda: window.task is None)
+
+    def test_closing_during_the_renewal_frees_the_vault(self):
+        """The renewal holds the key; the hidden window must not."""
+        gc.disable()
+        self.addCleanup(gc.enable)
+        for quitting in (False, True):
+            with self.subTest(quitting=quitting):
+                window = self.ended()
+                folder = self.make_tree(self.root / "docs", {"a": b"a"})
+                background = window._background
+                background.change(Settings((folder,)))
+                window.tray = Mock(usable=True)
+                self.press(window, "refreshEntry")
+                self.wait_page(window, ConnectPage)
+                self.press(window, "renewButton")
+                vaults = [
+                    weakref.ref(window.vault), weakref.ref(background._vault)
+                ]
+                if quitting:
+                    window.quit()
+                else:
+                    window.close()
+                    self.questions(window)[0].buttons()[0].click()
+                self.wait(lambda: window.task is None)
+                self.wait(lambda: not window.isVisible())
+                self.assertIsNone(window._sign_in)
+                self.assertFalse(window._lock_next)
+                PretendSignIn.latest = None
+                self.restore_access()
+                background.close(quickly=True)
+                self.wait(lambda: not background.busy)
+                QTest.qWait(100)
+                gc.collect()
+                self.assertEqual([one() for one in vaults if one()], [])
 
     def test_no_renewal_for_other_kinds_of_accounts(self):
         window = self.ended()

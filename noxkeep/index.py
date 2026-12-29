@@ -210,6 +210,9 @@ def write_index(
     target = Path(target)
     work = Path(work)
     data = to_bytes(index)
+    if len(data) > _MAX_INDEX_SIZE:
+        # Nobody could read it again.
+        raise FormatError("index is too large")
     fd, tmp_name = tempfile.mkstemp(
         prefix="noxkeep-index-", dir=str(work)
     )

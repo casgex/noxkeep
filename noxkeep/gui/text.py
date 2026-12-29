@@ -4,7 +4,7 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from noxkeep._text import count, escape_text
+from noxkeep._text import count, count_all, escape_text
 from noxkeep.automatic import FolderResult
 from noxkeep.control import Progress
 from noxkeep.errors import (
@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 
 _STEPS = {
     "reading": "Reading the list of files",
+    "fetching": "Downloading",
     "encrypting": "Encrypting",
     "sending": "Sending",
     "downloading": "Downloading",
@@ -49,6 +50,29 @@ def summary(report: Report, *, upload: bool) -> str:
         f"{len(report.done):,} uploaded, "
         f"{len(report.unchanged):,} unchanged, "
         f"{len(report.skipped):,} skipped, {len(report.failed):,} failed"
+    )
+
+
+def import_summary(
+    report: Report, files: int, folders: int, *, complete: bool
+) -> str:
+    """Return one line about an import of ``files`` and empty ``folders``.
+
+    What it did not reach counts as not imported. The report does not
+    name folders that were there already, so only a ``complete`` import
+    can tell them from those.
+    """
+    number = f"{len(report.done):,}"
+    if report.folders:
+        number = count_all(len(report.done), len(report.folders))
+    there = len(report.unchanged)
+    if complete:
+        there += folders - len(report.folders) - len(report.skipped)
+    imported = len(report.done) + len(report.folders)
+    missing = files + folders - imported - there
+    return (
+        f"{number} imported, {there:,} already there, "
+        f"{missing:,} not imported"
     )
 
 

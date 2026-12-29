@@ -17,7 +17,7 @@ Tested with Python 3.14. The tests use local folders and stand-ins for Microsoft
 | File | What it does |
 |---|---|
 | `noxkeep/__init__.py` | Package marker with a short description. |
-| `noxkeep/gui/` | The window: `app.py` is the main window, `theme.py` and `neon.py` are the look, `tray.py` is the icon next to the clock, the others are screens and helpers. |
+| `noxkeep/gui/` | The window: `app.py` is the main window, `theme.py` and `neon.py` are the look, `tray.py` is the icon next to the clock, `importing.py` has the screens of the import, the others are screens and helpers. |
 | `noxkeep/accounts.py` | Connects a cloud account with rclone, or signs in to it again; used by the window. |
 | `noxkeep/automatic.py` | The folders for automatic uploads, and one round over them. |
 | `noxkeep/control.py` | Progress and Cancel, used by the window. |
@@ -29,7 +29,10 @@ Tested with Python 3.14. The tests use local folders and stand-ins for Microsoft
 | `noxkeep/keys.py` | Master keys, key files, passphrases and recovery codes. |
 | `noxkeep/__main__.py` | Entry point that runs the command line. |
 | `noxkeep/cli.py` | The commands: init, upload, list, restore, create-folder and delete. |
+| `noxkeep/source.py` | Lists and fetches the readable files in the cloud account, for the import. |
+| `noxkeep/importing.py` | Imports these files into the vault, part by part. |
 | `noxkeep/index.py` | The encrypted index of the files in a vault. |
+| `noxkeep/_rclone.py` | One running rclone that does many orders. |
 | `noxkeep/remote.py` | Transfer of encrypted files with rclone. |
 | `noxkeep/vault.py` | Vault operations: create, recover, open, upload, restore, make folders and delete. |
 

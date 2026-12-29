@@ -1266,6 +1266,111 @@ exit 1
             vault.upload(self.write_source("a", b"a"), control=control)
         self.assertEqual(events[-1], "cleaning up")
 
+    def test_fetching_counts_for_half_of_a_file(self):
+        events = []
+        control = Control(events.append)
+        with patch.object(control_module, "_INTERVAL", 0):
+            control.begin()
+            control.plan(2, 200)
+            control.start_file("a", 100)
+            for step in ("fetching", "encrypting", "sending"):
+                control.step(step, 10)
+                control.advance(5)
+                control.advance(10)
+            control.finish_file()
+            # Without fetching, sending counts for all of it.
+            control.start_file("b", 100)
+            control.step("sending", 10)
+            control.advance(5)
+        self.assertEqual(
+            [event.bytes_done for event in events],
+            [0, 0, 25, 50, 50, 50, 50, 50, 75, 100, 100, 100, 150],
+        )
+
+    def test_files_at_the_same_time(self):
+        def on_the_way(path, done):
+            return Progress("sending", path, done, 100, 0, 1, done, 100)
+
+        events = []
+        control = Control(events.append)
+        with patch.object(control_module, "_INTERVAL", 0):
+            control.begin()
+            control.plan(3, 300)
+            control.under_way([on_the_way("a", 10), on_the_way("b", 80)])
+            # The smaller part of the bytes was counted for "a".
+            control.count_file(100)
+            control.under_way([on_the_way("b", 80), on_the_way("c", 90)])
+            control.count_file(100)
+            control.under_way([on_the_way("c", 90)])
+            control.count_file(100)
+        self.assertEqual(
+            [event.bytes_done for event in events],
+            [0, 90, 100, 270, 270, 290, 300],
+        )
+        self.assertEqual(
+            [event.path for event in events],
+            ["", "a", "a", "b", "b", "c", "c"],
+        )
+        self.assertEqual(events[-1].files_done, 3)
+        control.cancel()
+        with self.assertRaises(CancelledError):
+            control.under_way([on_the_way("c", 90)])
+
+    def test_a_part_reports_through_the_whole(self):
+        events = []
+        whole = Control(events.append)
+        whole.begin()
+        part = whole.part(3, 30, 10, 100)
+        part.begin()
+        part.plan(2, 20)
+        part.start_file("a", 10)
+        part.finish_file()
+        part.end()
+        last = events[-1]
+        self.assertEqual((last.files_done, last.files_total), (4, 10))
+        self.assertEqual((last.bytes_done, last.bytes_total), (40, 100))
+
+    def test_a_failing_callback_is_not_called_by_the_next_part(self):
+        calls = []
+
+        def callback(progress):
+            calls.append(progress)
+            raise RuntimeError
+
+        whole = Control(callback)
+        for _ in range(2):
+            whole.part(0, 0, 1, 1).step("reading")
+        self.assertEqual(len(calls), 1)
+
+    def test_a_cancel_of_the_whole_ends_the_part(self):
+        for method in ("check", "commit"):
+            whole = Control()
+            whole.begin()
+            part = whole.part(0, 0, 1, 1)
+            part.begin()
+            getattr(part, method)()
+            self.assertTrue(whole.cancel())
+            late = whole.part(0, 0, 1, 1)
+            late.begin()
+            with self.subTest(method=method):
+                with self.assertRaises(CancelledError):
+                    getattr(late, method)()
+                if method == "commit":
+                    # It is too late for this part, not for the whole.
+                    part.check()
+                    part.commit()
+
+    def test_a_part_shares_the_end_of_the_clean_up(self):
+        whole = Control()
+        part = whole.part(0, 0, 1, 1)
+        self.assertFalse(part.clean_up_skipped)
+        whole.skip_clean_up()
+        self.assertTrue(part.clean_up_skipped)
+        part.start_deleting()
+        self.assertTrue(whole.deleting)
+        whole.part(0, 0, 1, 1)
+        self.assertFalse(whole.deleting)
+
     def test_json_messages_of_rclone(self):
         prefix = "rclone copyto failed with exit code 1"
         error = b'{"level":"error","msg":"no\\n  space"}\n'

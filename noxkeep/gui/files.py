@@ -124,6 +124,7 @@ class FilesPage(QWidget):
 
     upload_wanted = Signal()
     automatic_wanted = Signal()
+    import_wanted = Signal()
     sources_dropped = Signal(object)
     # Files to upload, which can be none yet, and the folder for them.
     upload_into_wanted = Signal(object, object)
@@ -169,6 +170,9 @@ class FilesPage(QWidget):
         )
         self._automatic_entry = self._entry(
             menu, "Automatic uploads…", "automatic", "automaticEntry"
+        )
+        self._import_entry = self._entry(
+            menu, "Import from the cloud…", "import", "importEntry"
         )
         self._restore_all_entry = self._entry(
             menu, "Restore all…", "restore", "restoreAllEntry"
@@ -297,6 +301,7 @@ class FilesPage(QWidget):
             (self._lock_entry, self.lock_wanted.emit),
             (self._code_entry, self.code_wanted.emit),
             (self._automatic_entry, self.automatic_wanted.emit),
+            (self._import_entry, self.import_wanted.emit),
             (self._restore_all_entry, self._on_restore_all),
             (
                 self._folder_entry,
@@ -410,6 +415,10 @@ class FilesPage(QWidget):
         """Return the path that belongs to a row, "" if there is none."""
         first = index.siblingAtColumn(0)
         return self._paths[first.data(PATH_ROLE)] if index.isValid() else ""
+
+    def set_can_import(self, possible: bool) -> None:
+        """Offer the import from the cloud in the menu, or not."""
+        self._import_entry.setVisible(possible)
 
     def show_automatic(self, text: str) -> None:
         """Say how the automatic uploads are going."""
@@ -658,6 +667,7 @@ class FilesPage(QWidget):
             self._lock_entry,
             self._folder_entry,
             self._automatic_entry,
+            self._import_entry,
         ):
             entry.setEnabled(not busy)
         self._restore_all_entry.setEnabled(

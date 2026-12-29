@@ -11,11 +11,9 @@ user can open. Nothing secret is in a command line or in an output.
 
 import contextlib
 import errno
-import http.client
 import json
 import os
 import re
-import select
 import socket
 import subprocess
 import tempfile
@@ -25,12 +23,18 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
+from noxkeep._rclone import (
+    _CALL_SECONDS,
+    _environment,
+    _private_place,
+    _Rclone,
+    _RefusedError,
+)
 from noxkeep.container import max_encrypted_size
 from noxkeep.control import Control
 from noxkeep.errors import RemoteError, renewal_command
 
 SIGN_IN_SECONDS = 15 * 60
-_CALL_SECONDS = 120
 # The first rclone that tells the address for the browser.
 _OLDEST = (1, 75)
 # The files of the user. Without this, rclone also asks for files that
@@ -93,144 +97,6 @@ GOOGLE = _Cloud(
 )
 
 
-class _RefusedError(Exception):
-    """rclone answered with an error."""
-
-
-class _Rclone:
-    """A running rclone that takes orders through a private socket."""
-
-    def __init__(
-        self, folder: Path, config: Path | None, control: Control
-    ) -> None:
-        """Prepare it; ``config`` replaces the settings of the user."""
-        self._socket = folder / ("own" if config else "real")
-        self._control = control
-        self._proc: subprocess.Popen[bytes] | None = None
-        self._command = [
-            "rclone",
-            "rcd",
-            "--rc-no-auth",
-            f"--rc-addr=unix://{self._socket}",
-            "--ask-password=false",
-        ]
-        if config is not None:
-            self._command.append(f"--config={config}")
-        else:
-            # It tries this often to write its settings.
-            self._command.append("--low-level-retries=2")
-
-    def __enter__(self) -> "_Rclone":
-        """Start rclone and wait until it listens."""
-        try:
-            self._proc = subprocess.Popen(
-                self._command,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                env=_environment(),
-            )
-        except FileNotFoundError as exc:
-            raise RemoteError("rclone is not installed") from exc
-        try:
-            end = time.monotonic() + 20
-            while True:
-                try:
-                    self._connect().close()
-                    return self
-                except (FileNotFoundError, ConnectionRefusedError):
-                    self._look(end)
-                    time.sleep(0.05)
-        except OSError as exc:
-            self.__exit__()
-            raise RemoteError(
-                f"cannot talk to rclone: {exc.strerror or exc}"
-            ) from exc
-        except BaseException:
-            self.__exit__()
-            raise
-
-    def __exit__(self, *_args: object) -> None:
-        """End rclone, but not a browser or anything else."""
-        self._proc.terminate()
-        try:
-            self._proc.wait(3)
-        except subprocess.TimeoutExpired:
-            self._proc.kill()
-            self._proc.wait()
-        # rclone does not always do this, and the next one needs the name.
-        with contextlib.suppress(OSError):
-            self._socket.unlink()
-
-    def _connect(self) -> socket.socket:
-        """Return a new connection."""
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        try:
-            sock.settimeout(20)
-            sock.connect(str(self._socket))
-        except BaseException:
-            sock.close()
-            raise
-        return sock
-
-    def _look(self, end: float) -> None:
-        """Raise if there is no point in waiting any longer."""
-        self._control.check()
-        if self._proc.poll() is not None:
-            raise RemoteError("rclone ended unexpectedly")
-        if time.monotonic() > end:
-            raise RemoteError("rclone or the sign-in took too long")
-
-    def wait_for(self, ready: Callable[[], bool], seconds: float) -> None:
-        """Wait until ``ready``; notice a cancel within 0.1 seconds."""
-        end = time.monotonic() + seconds
-        while not ready():
-            self._look(end)
-
-    def call(
-        self,
-        path: str,
-        params: dict[str, Any],
-        seconds: float = _CALL_SECONDS,
-        meanwhile: Callable[[], None] | None = None,
-    ) -> dict[str, Any]:
-        """Send one order and return the answer.
-
-        ``meanwhile`` is called about ten times a second until then.
-        """
-        try:
-            sock = self._connect()
-            with sock:
-                link = http.client.HTTPConnection("localhost")
-                link.sock = sock
-                link.request(
-                    "POST",
-                    f"/{path}",
-                    json.dumps(params),
-                    {"Content-Type": "application/json"},
-                )
-                poller = select.poll()
-                poller.register(sock, select.POLLIN)
-
-                def answered() -> bool:
-                    if poller.poll(100):
-                        return True
-                    if meanwhile is not None:
-                        meanwhile()
-                    return False
-
-                self.wait_for(answered, seconds)
-                answer = link.getresponse()
-                data = json.loads(answer.read())
-        except (OSError, http.client.HTTPException, ValueError) as exc:
-            raise RemoteError("rclone gave no usable answer") from exc
-        if not isinstance(data, dict):
-            raise RemoteError("rclone gave no usable answer")
-        if answer.status != 200:
-            raise _RefusedError(str(data.get("error", "")))
-        return data
-
-
 def _another() -> RemoteError:
     """Return the error for a port that is in use."""
     return RemoteError(
@@ -285,21 +151,6 @@ def _explain(text: str, cloud: _Cloud = ONEDRIVE) -> RemoteError:
     if len(text) > 300:
         text = text[:300] + "…"
     return RemoteError(f"the account could not be connected: {text}")
-
-
-def _environment() -> dict[str, str]:
-    """Return the variables for rclone.
-
-    Variables can make rclone listen for orders from everybody, or write
-    all it sends into a log. Only those that lead to its settings stay.
-    """
-    return {
-        key: value
-        for key, value in os.environ.items()
-        if not key.startswith("RCLONE_")
-        or key.startswith("RCLONE_CONFIG")
-        or key in ("RCLONE_PASSWORD_COMMAND", "RCLONE_CA_CERT")
-    }
 
 
 def _output(control: Control, *args: str) -> str | None:
@@ -425,14 +276,6 @@ def _second_address_taken() -> Iterator[None]:
                 raise _another() from None
             # This computer has no IPv6.
         yield
-
-
-def _private_place() -> str | None:
-    """Return a folder in memory for the temporary folder, if any."""
-    place = os.environ.get("XDG_RUNTIME_DIR", "")
-    if place.startswith("/") and os.access(place, os.W_OK | os.X_OK):
-        return place
-    return None
 
 
 def _free_name(first: str, taken: list[str]) -> str:

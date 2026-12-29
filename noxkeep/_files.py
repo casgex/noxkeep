@@ -10,6 +10,9 @@ from pathlib import Path
 from noxkeep.errors import KeyFileError
 
 TEMP_PREFIX = ".cloudvault-tmp-"
+# An import leaves this much of the disk free.
+_SPARE_BYTES = 100 * 1024**2
+_NO_SPACE = "not enough free space on this computer"
 
 _UTIME_IGNORED_ERRNOS = frozenset(
     {errno.EPERM, errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP}

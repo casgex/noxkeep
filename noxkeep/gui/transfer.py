@@ -364,10 +364,18 @@ class ProgressPage(QWidget):
     skip_wanted = Signal()
 
     def __init__(
-        self, title: str, parent: QWidget | None = None
+        self,
+        title: str,
+        parent: QWidget | None = None,
+        *,
+        in_parts: bool = False,
     ) -> None:
-        """Create the page with its title."""
+        """Create the page with its title.
+
+        Work ``in_parts`` can be cancelled while one of them finishes.
+        """
         super().__init__(parent)
+        self._in_parts = in_parts
         self._cancelling = False
         self._too_late = False
         layout = narrow_column(self)
@@ -443,7 +451,11 @@ class ProgressPage(QWidget):
             # With files to delete, the new version is already safe.
             self.skipButton.setVisible(progress.file_total > 0)
             self.cancelButton.setVisible(True)
-            self.cancelButton.setEnabled(False)
+            self.cancelButton.setEnabled(
+                self._in_parts
+                and not self._cancelling
+                and not self._too_late
+            )
         else:
             self.skipButton.setVisible(False)
             self.cancelButton.setVisible(True)

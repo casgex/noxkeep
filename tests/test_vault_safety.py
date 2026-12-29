@@ -57,7 +57,7 @@ def _fake_resolve(base, name):
     return base.joinpath(*parts) if parts else base
 
 
-def _fake_upload(self, local, name):
+def _fake_upload(self, local, name, *, check=True):
     local = Path(local)
     if not local.is_file():
         raise RemoteError(f"upload source is not a file: {local}")

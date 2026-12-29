@@ -2,7 +2,7 @@
 
 The details of using Noxkeep. Start with [Set up Noxkeep](../README.md#set-up-noxkeep) in the README.
 
-[Passphrase and recovery code](#passphrase-and-recovery-code) · [The window](#the-window) · [Uploads](#uploads) · [Automatic uploads](#automatic-uploads) · [Folders](#folders) · [Delete files](#delete-files) · [Commands](#commands) · [OneDrive](#onedrive) · [Google Drive](#google-drive) · [Other clouds](#other-clouds) · [Sign in again](#sign-in-again) · [On a new computer](#on-a-new-computer) · [How it protects files](#how-it-protects-files) · [Good to know](#good-to-know)
+[Passphrase and recovery code](#passphrase-and-recovery-code) · [The window](#the-window) · [Uploads](#uploads) · [Automatic uploads](#automatic-uploads) · [Import from the cloud](#import-from-the-cloud) · [Folders](#folders) · [Delete files](#delete-files) · [Commands](#commands) · [OneDrive](#onedrive) · [Google Drive](#google-drive) · [Other clouds](#other-clouds) · [Sign in again](#sign-in-again) · [On a new computer](#on-a-new-computer) · [How it protects files](#how-it-protects-files) · [Good to know](#good-to-know)
 
 ## Passphrase and recovery code
 
@@ -21,6 +21,7 @@ How to install and open it: [Set up Noxkeep](../README.md#set-up-noxkeep). It us
 - Drag files or folders into the window, or press Upload. Several things are uploaded together, and Cancel undoes all of them.
 - Upload puts things at the top of the vault. To put them into a folder, drag them onto it (it lights up), or right-click it and choose Upload here…
 - A file or folder with a name that is already in that place replaces or updates that one, even if it comes from another place. The upload screen shows this before it starts.
+- To bring in files that are already in your cloud, choose Import from the cloud… in the menu, see [Import from the cloud](#import-from-the-cloud).
 - To restore, select files or folders. A selected folder is restored as a whole, also the files that a search hides. Existing files are only replaced if you tick the box.
 - To delete, select files or folders and press Delete…, see [Delete files](#delete-files).
 - The window locks after 10 minutes without use, but not while it works for you. [Automatic uploads](#automatic-uploads) go on while it is locked. Lock the screen of your computer too when you leave it.
@@ -71,6 +72,18 @@ Choose **Automatic uploads…** in the menu of the window and add the folders, f
 - Folders on network drives and most USB sticks cannot be chosen, because Noxkeep cannot recognise there which files have changed. The same files inside a chosen folder are left out and listed under **Details…**
 - Use automatic uploads on one computer only.
 - The list of folders is in the file `automatic.json` in the vault folder on this computer. It is not encrypted and never leaves the computer.
+
+## Import from the cloud
+
+Choose **Import from the cloud…** in the menu of the window. Noxkeep lists what is in the cloud account of your vault. Untick what you do not want and press **Import**: the files come into the vault with the same folders. After you make a new vault, the window offers this once.
+
+- **The originals stay in your cloud.** Noxkeep only reads them. Until you delete them yourself, your provider can still read them, and both copies need space.
+- The files pass through this computer, up to 8 at the same time: each one is downloaded, encrypted and sent. For a moment this needs free disk space for these files, their encrypted copies, which are a little bigger, and 100 MiB more.
+- A file in the vault is never replaced. A file that is there already is left out; a different one with the same name is listed as failed. If its copy in the vault is missing or has a wrong size, the file is listed as failed too; delete it there and import again.
+- You can cancel at any time. What was imported is saved about every 5 minutes and stays in the vault. Import again to go on with the rest.
+- The folder of the vault itself and files that end with `.cvlt` are left out.
+- OneDrive lets no other program into its Personal Vault, even while it is unlocked. The window says that it is left out. To import those files, move them to a normal folder in OneDrive first.
+- It does not work with Google Drive yet, and there is no import for a vault in a local folder.
 
 ## Folders
 

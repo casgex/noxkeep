@@ -57,6 +57,7 @@ from noxkeep.gui.clipboard import CopyState, SecretClipboard
 from noxkeep.gui.connect import ConnectPage
 from noxkeep.gui.files import FilesPage
 from noxkeep.gui.folder import FolderDialog
+from noxkeep.gui.importing import ImportPage, OfferPage
 from noxkeep.gui.menu import (
     MenuError,
     add_entry,
@@ -81,6 +82,7 @@ from noxkeep.gui.text import (
     automatic_rows,
     automatic_status,
     describe_error,
+    import_summary,
     summary,
     tray_status,
 )
@@ -91,9 +93,11 @@ from noxkeep.gui.transfer import (
     ResultPage,
     UploadPage,
 )
+from noxkeep.importing import import_all
 from noxkeep.index import IndexEntry
 from noxkeep.keys import load_key_file, to_recovery_code
 from noxkeep.remote import Remote
+from noxkeep.source import CloudFile, CloudListing, CloudSource, can_import
 from noxkeep.vault import (
     Listing,
     Report,
@@ -127,6 +131,9 @@ _ENDED_RESTORE = (
     "The sign-in ended before all files were restored. Press Restore to try "
     "again. Files that are already there then count as failed, unless you "
     "let them be replaced."
+)
+_ENDED_IMPORT = (
+    "The sign-in ended before everything was imported. Press Import to go on."
 )
 
 
@@ -496,6 +503,8 @@ class MainWindow(QMainWindow):
             page.code_wanted.connect(self.show_reveal)
             page.warnings_wanted.connect(self.show_warnings)
             page.automatic_wanted.connect(self.show_automatic)
+            page.import_wanted.connect(self.show_import)
+            page.set_can_import(can_import(self.vault.remote.target))
             self._files = page
             self._show_background()
         self._show(self._files)
@@ -775,10 +784,12 @@ class MainWindow(QMainWindow):
         done: Callable[[Task], None],
         *,
         alone: bool = True,
+        in_parts: bool = False,
     ) -> None:
         """Do ``work`` in a second thread; show progress if ``title``.
 
-        ``alone`` stops the automatic uploads until it has ended.
+        ``alone`` stops the automatic uploads until it has ended. Work
+        ``in_parts`` can be cancelled at any time.
         """
         if self.task is not None or self._quitting or self._ending:
             return
@@ -791,7 +802,7 @@ class MainWindow(QMainWindow):
                 task.deleteLater()
 
         if title:
-            page = ProgressPage(title)
+            page = ProgressPage(title, in_parts=in_parts)
             page.cancel_wanted.connect(self.cancel)
             page.skip_wanted.connect(self.skip_clean_up)
             self._show(page)
@@ -811,13 +822,15 @@ class MainWindow(QMainWindow):
         """Go on after a task, or end the program if that is wanted."""
         self.task = None
         self._background.release()
-        if (
+        lock_next = self._lock_next or (
+            # It ended before the timer noticed that nobody is here.
             self._sign_in is not None
             and self.vault is not None
             and _now() - self._last_use >= self._lock_after
-        ):
-            # It ended before the timer noticed that nobody is here.
-            self._lock_next = True
+        )
+        self._lock_next = False
+        # A renewal holds the key, so it must not outlive its task.
+        self._sign_in = None
         self._last_use = _now()
         self._progress_timer.stop()
         if self._question is not None:
@@ -840,9 +853,7 @@ class MainWindow(QMainWindow):
             else:
                 self.close()
                 return
-        if self._lock_next:
-            self._lock_next = False
-            self._sign_in = None
+        if lock_next:
             self.lock()
             return
         self._leaving = False
@@ -889,7 +900,6 @@ class MainWindow(QMainWindow):
         self._sign_in = sign_in
 
         def done(task: Task) -> None:
-            self._sign_in = None
             if isinstance(task.error, CancelledError):
                 page.show_choice()
             elif task.error is not None:
@@ -1002,7 +1012,7 @@ class MainWindow(QMainWindow):
         """Go on after the recovery code was typed back."""
         _clear_marker(self.folder)
         self.show_files()
-        self.refresh()
+        self.refresh(offer=True)
 
     def _copy_changed(self, state: CopyState) -> None:
         """Say whether the recovery code is on the clipboard."""
@@ -1050,8 +1060,11 @@ class MainWindow(QMainWindow):
         page.set_busy(True)
         self._start("", work, done, alone=False)
 
-    def refresh(self) -> None:
-        """Read the list of files from the cloud."""
+    def refresh(self, *, offer: bool = False) -> None:
+        """Read the list of files from the cloud.
+
+        ``offer`` asks about an import afterwards if the vault is empty.
+        """
         if self.task is not None or self.vault is None:
             return
         vault = self.vault
@@ -1068,6 +1081,15 @@ class MainWindow(QMainWindow):
                 return
             self._set_listing(task.result)
             self._background.open(vault)
+            if (
+                offer
+                and not (self.entries or self.folders)
+                and can_import(vault.remote.target)
+            ):
+                page = OfferPage()
+                page.later_wanted.connect(self.show_files)
+                page.import_wanted.connect(self.show_import)
+                self._show(page)
 
         self._start(
             "Reading your vault",
@@ -1136,6 +1158,121 @@ class MainWindow(QMainWindow):
             ),
             done,
         )
+
+    def show_import(self) -> None:
+        """List what is in the cloud account; let the user choose."""
+        if self.task is not None or self.vault is None:
+            return
+        if not self._is_known():
+            return
+        self._files.show_error("")
+        source = CloudSource(self.vault.remote.target)
+
+        def work(control: Control) -> CloudListing:
+            control.begin()
+            try:
+                control.step("reading")
+                with source.open(control):
+                    listing = source.listing()
+                # A cancel that was accepted must still count.
+                control.commit()
+                return listing
+            finally:
+                control.end()
+
+        def done(task: Task) -> None:
+            error = task.error
+            if error is not None:
+                self.show_files()
+                if isinstance(error, CancelledError) and not error.__cause__:
+                    return
+                self._files.show_error(describe_error(error))
+                self._offer_renewal(error, self.show_import, self.show_files)
+                return
+            page = ImportPage(task.result)
+            page.back_wanted.connect(self._leave_import)
+            page.start_wanted.connect(self.import_files)
+            self._form = page
+            self._show(page)
+
+        self._start("Reading your cloud", work, done)
+
+    def _leave_import(self) -> None:
+        """Show the files; read them again if an import has changed them."""
+        if self.entries is None:
+            self.refresh()
+        else:
+            self.show_files()
+
+    def import_files(
+        self, files: list[CloudFile], folders: list[str]
+    ) -> None:
+        """Bring files and empty folders of the cloud into the vault."""
+        vault = self.vault
+        source = CloudSource(vault.remote.target)
+
+        def work(control: Control) -> Report:
+            # ``import_all`` begins ``control`` itself, but a cancel must
+            # also work while rclone starts.
+            opening = control.part(0, 0, 0, 0)
+            opening.begin()
+            with source.open(opening):
+                return import_all(vault, source, files, folders, control)
+
+        def done(task: Task) -> None:
+            self._import_done(task, len(files), len(folders))
+
+        self._start("Importing", work, done, in_parts=True)
+
+    def _import_done(self, task: Task, files: int, folders: int) -> None:
+        """Show the result for the numbers of chosen files and folders."""
+        self._forget_listing()
+        error = task.error
+        if error is None:
+            report = task.result
+        else:
+            # There is none if it ended before the first file.
+            report = getattr(error, "report", None) or Report([], [], [])
+        problem = ""
+        if isinstance(error, CancelledError):
+            title = "Import cancelled"
+            if error.__cause__:
+                problem = describe_error(error)
+        elif error is not None:
+            title = "Import stopped"
+            problem = describe_error(error)
+        elif report.stopped:
+            title = "Import stopped"
+            problem = "Too many files in a row did not work."
+        else:
+            title = "Import finished"
+            if report.failed or report.skipped:
+                title += ", but not everything worked"
+        text = import_summary(
+            report, files, folders, complete=error is None
+        )
+        if (error is not None or report.stopped) and (
+            report.done or report.folders
+        ):
+            text += (
+                "\nWhat was imported is in your vault. "
+                "Import again to go on."
+            )
+        details = _details(report, self.vault.warnings)
+        form = self._form
+
+        def finished() -> None:
+            self._show_result(title, text, problem, details, True)
+
+        def go_on() -> None:
+            self._show(form)
+            form.show_error(_ENDED_IMPORT)
+
+        if self._offer_renewal(error, go_on, finished):
+            # What a lock would tell now.
+            self._outcome = f"{title}\n{text}"
+        else:
+            finished()
 
     def restore(
         self, paths: list[str] | None, folder: Path, overwrite: bool

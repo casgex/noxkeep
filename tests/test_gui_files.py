@@ -348,6 +348,9 @@ class FilesPageTests(unittest.TestCase):
         self.assertFalse(
             widget(self.page, QAction, "codeEntry").isEnabled()
         )
+        self.assertFalse(
+            widget(self.page, QAction, "importEntry").isEnabled()
+        )
         self.page.set_busy(False)
         self.assertTrue(
             widget(self.page, QLineEdit, "searchEdit").isEnabled()

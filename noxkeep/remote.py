@@ -1,5 +1,6 @@
 """Transfer of encrypted files with rclone for Noxkeep."""
 
+import contextlib
 import json
 import os
 import re
@@ -8,9 +9,11 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator, TypeVar
 
 from noxkeep._files import write_all
+from noxkeep import _rclone as _running_rclone
+from noxkeep._rclone import _Rclone, _RefusedError, _running
 from noxkeep.control import Control
 from noxkeep.errors import (
     AccessEndedError,
@@ -52,6 +55,21 @@ _RECONNECT_RE = re.compile(
 # Google and Microsoft refuse an access that did not run out yet, for example
 # because the user took it back. rclone gives no advice then.
 _REFUSED_RE = re.compile(r"\b(authError|InvalidAuthenticationToken)\b")
+# What the rclone commands do by themselves: a running one is started with
+# fewer tries, and it sends a file only once.
+_ORDER_SETTINGS = {"LowLevelRetries": 10}
+_SEND_TRIES = 3
+_ORDER_SECONDS = 24 * 60 * 60
+_NAMES_ONLY = {"noModTime": True, "noMimeType": True}
+_Answer = TypeVar("_Answer")
+_DROPPED_VARIABLES = tuple(
+    f"RCLONE_{name}"
+    for name in (
+        "RC_", "EXCLUDE", "INCLUDE", "FILTER", "FILES_FROM", "HASH_FILTER",
+        "METADATA_", "MIN_AGE", "MIN_SIZE", "MAX_AGE", "MAX_SIZE",
+        "MAX_DEPTH", "IGNORE_CASE", "DELETE_EXCLUDED",
+    )
+)
 
 
 class Remote:
@@ -75,12 +93,97 @@ class Remote:
             self.local_path = None
             self.target = target
         self.control: Control | None = None
+        self._rclone: _Rclone | None = None
 
-    def upload(self, local: Path, name: str) -> None:
-        """Upload ``local`` to ``name`` and verify its size there."""
+    @contextlib.contextmanager
+    def connected(self, rclone: _Rclone | None = None) -> Iterator[None]:
+        """Do everything with one running rclone, for a target in a cloud.
+
+        Each command signs in and looks up the folders again; this does it
+        once. ``rclone`` is one that runs already, without the variables of
+        the user. If there are any that matter, it is not used.
+        """
+        if self.local_path is not None or self._rclone is not None:
+            yield
+            return
+        if (
+            rclone is not None
+            and _environment() == _running_rclone._environment()
+        ):
+            running = contextlib.nullcontext(rclone)
+        else:
+            running = _running(
+                self.control or Control(), environment=_environment()
+            )
+        with running as self._rclone:
+            try:
+                yield
+            finally:
+                self._rclone = None
+
+    def _is_connected(self) -> bool:
+        """Return whether to give orders to the running rclone.
+
+        The clean-up goes on with commands if that one has ended.
+        """
+        return self._rclone is not None and (
+            self._rclone.runs
+            or self.control is None
+            or not self.control.deleting
+        )
+
+    def _order(
+        self,
+        order: Callable[[_Rclone, Callable[[], None]], _Answer],
+        on_look: Callable[[], bool] | None = None,
+        clean_up_seconds: float | None = None,
+    ) -> _Answer:
+        """Give ``order`` to the running rclone, like ``_watch``.
+
+        It gets the rclone and what to call while it waits. ``on_look`` is
+        called then too, and returns whether rclone did something.
+        """
+        control = self.control or Control()
+        control.check()
+        started = time.monotonic()
+
+        def look() -> None:
+            """Stop a call of the clean-up that hangs."""
+            nonlocal started
+            if on_look is not None and on_look():
+                started = time.monotonic()
+            _check_clean_up(control, started, clean_up_seconds)
+
+        try:
+            return order(self._rclone.used_by(control), look)
+        except _RefusedError as exc:
+            text = " ".join(str(exc).split())
+            error = _explained(text, f"rclone failed: {text}")
+            if exc.status == 404 and type(error) is RemoteError:
+                error = RemoteNotFoundError(str(error))
+            raise error from None
+
+    def _call(self, path: str, params: dict[str, Any]) -> dict[str, Any]:
+        """Return the answer to one order about the target."""
+        return self._order(
+            lambda rclone, look: rclone.call(
+                path,
+                {"fs": self.target, "_config": _ORDER_SETTINGS, **params},
+                _ORDER_SECONDS,
+                look,
+            )
+        )
+
+    def upload(self, local: Path, name: str, *, check: bool = True) -> None:
+        """Upload ``local`` to ``name`` and verify its size there.
+
+        Without ``check`` the caller must look at the size in the cloud.
+        """
         local = Path(local)
         expected = os.stat(local).st_size
-        if self.control is not None:
+        if self._is_connected():
+            self._send(local, name, expected)
+        elif self.control is not None:
             self._upload_controlled(local, name, expected, self.control)
         else:
             result = self._run(
@@ -92,9 +195,42 @@ class Remote:
                 raise self._failure(
                     "copyto", result.returncode, result.stderr
                 )
-        actual = self.size(name)
-        if actual != expected:
+        if check and self.size(name) != expected:
             raise RemoteError("uploaded file has the wrong size")
+
+    def _send(self, local: Path, name: str, expected: int) -> None:
+        """Send ``local`` with the running rclone."""
+
+        def report(sent: int) -> None:
+            """Report the bytes sent."""
+            if self.control is not None:
+                self.control.advance(min(sent, expected))
+
+        for tries_left in reversed(range(_SEND_TRIES)):
+            try:
+                self._order(
+                    lambda rclone, look: rclone.copy_file(
+                        (str(local.absolute().parent), local.name),
+                        (self.target, name),
+                        # The name is new, so nobody has to look for it.
+                        {
+                            **_ORDER_SETTINGS,
+                            "IgnoreTimes": True,
+                            "NoCheckDest": True,
+                        },
+                        look,
+                        report,
+                    )
+                )
+                return
+            except AccessEndedError:
+                raise
+            except RemoteError as exc:
+                if tries_left:
+                    continue
+                if isinstance(exc, RemoteNotFoundError):
+                    raise RemoteError(str(exc)) from None
+                raise
 
     def _upload_controlled(
         self, local: Path, name: str, expected: int, control: Control
@@ -124,6 +260,13 @@ class Remote:
 
     def size(self, name: str) -> int | None:
         """Return the size of ``name``, or ``None`` if it does not exist."""
+        if self._is_connected():
+            answer = self._call(
+                "operations/stat", {"remote": name, "opt": _NAMES_ONLY}
+            )
+            if "item" in answer and answer["item"] is None:
+                return None
+            return _size_of(answer.get("item"))
         result = self._run(
             "lsjson", ["--stat"], [self._address(name)]
         )
@@ -133,14 +276,7 @@ class Remote:
             data = json.loads(result.stdout.decode("utf-8"))
         except (ValueError, UnicodeDecodeError, RecursionError) as exc:
             raise RemoteError("invalid rclone output") from exc
-        if (
-            not isinstance(data, dict)
-            or not _is_int(data.get("Size"))
-            or data["Size"] < 0
-            or data.get("IsDir") is not False
-        ):
-            raise RemoteError("invalid rclone output")
-        return data["Size"]
+        return _size_of(data)
 
     def download(self, name: str, local: Path, max_size: int) -> None:
         """Download ``name`` to ``local``, which must not already exist.
@@ -156,7 +292,9 @@ class Remote:
         )
         succeeded = False
         try:
-            if self.control is None:
+            if self._is_connected():
+                self._fetch(name, local, max_size)
+            elif self.control is None:
                 self._cat(name, fd, max_size)
             else:
                 self._cat_controlled(name, fd, max_size, self.control)
@@ -171,6 +309,55 @@ class Remote:
                     os.unlink(local)
                 except OSError:
                     pass
+
+    def _fetch(self, name: str, local: Path, max_size: int) -> None:
+        """Replace ``local`` by ``name``, with the running rclone."""
+        control = self.control or Control()
+        with tempfile.TemporaryDirectory(
+            prefix="fetch-", dir=local.parent, ignore_cleanup_errors=True
+        ) as temp:
+            file = Path(temp) / "file"
+
+            def look() -> bool:
+                """Report the bytes received, and stop if there are more."""
+                try:
+                    size = os.lstat(file).st_size
+                except FileNotFoundError:
+                    return False
+                _check_download_size(size, max_size)
+                control.advance(size)
+                return False
+
+            try:
+                self._order(
+                    lambda rclone, wait: rclone.copy_file(
+                        (self.target, name),
+                        # No space is taken for a size that is only claimed.
+                        (
+                            ":local,no_preallocate:" + os.path.abspath(temp),
+                            "file",
+                        ),
+                        # rclone itself stops at the limit, so nobody has
+                        # to ask for the size first.
+                        {
+                            **_ORDER_SETTINGS,
+                            "Inplace": True,
+                            "MaxTransfer": max_size,
+                            "CutoffMode": "HARD",
+                        },
+                        wait,
+                    ),
+                    look,
+                )
+            except RemoteError as exc:
+                if "max transfer limit reached" in str(exc):
+                    _check_download_size(max_size + 1, max_size)
+                raise
+            if not file.is_file():
+                raise RemoteError("rclone delivered no file")
+            look()
+            os.chmod(file, 0o600)
+            os.replace(file, local)
 
     def _cat(self, name: str, fd: int, max_size: int) -> None:
         """Write the content of ``name`` to ``fd``."""
@@ -252,6 +439,10 @@ class Remote:
 
     def delete(self, name: str) -> None:
         """Delete ``name``; not finding it is fine."""
+        if self._is_connected():
+            with contextlib.suppress(RemoteNotFoundError):
+                self._call("operations/deletefile", {"remote": name})
+            return
         result = self._run("deletefile", [], [self._address(name)])
         if result.returncode in _NOT_FOUND_CODES:
             return
@@ -289,6 +480,9 @@ class Remote:
                 write_all(fd, "".join(f"{n}\n" for n in names).encode())
             finally:
                 os.close(fd)
+            if self._is_connected():
+                self._delete_listed(folder, list_path, len(names), on_deleted)
+                return
             command = self._command(
                 "delete",
                 [*_DELETE_OPTIONS, "--files-from-raw", list_path],
@@ -319,8 +513,60 @@ class Remote:
         if returncode not in (0, *_NOT_FOUND_CODES):
             raise self._failure("delete", returncode, errors)
 
+    def _delete_listed(
+        self,
+        folder: str,
+        list_path: str,
+        most: int,
+        on_deleted: Callable[[], None],
+    ) -> None:
+        """Delete the files in a list, with the running rclone."""
+        group = f"delete-{os.path.basename(list_path)}"
+        rclone = self._rclone.used_by(Control())
+        deleted = 0
+
+        def look() -> bool:
+            """Report what was deleted; return whether it was something."""
+            nonlocal deleted
+            try:
+                now = rclone.call("core/stats", {"group": group}, 5)
+            except (_RefusedError, RemoteError):
+                return False
+            now = now.get("deletes")
+            new = min(now, most) - deleted if _is_int(now) else 0
+            for _ in range(new):
+                deleted += 1
+                on_deleted()
+            return new > 0
+
+        try:
+            with contextlib.suppress(RemoteNotFoundError):
+                self._order(
+                    lambda running, wait: running.call(
+                        "operations/delete",
+                        {
+                            "fs": self._address(folder),
+                            "_filter": {"FilesFromRaw": [list_path]},
+                            # A setting of the user would stop it.
+                            "_config": {**_ORDER_SETTINGS, "MaxDelete": -1},
+                            "_group": group,
+                        },
+                        _ORDER_SECONDS,
+                        wait,
+                    ),
+                    look,
+                    _DELETE_MANY_SECONDS,
+                )
+        finally:
+            look()
+
     def names(self, folder: str) -> list[str]:
         """Return the sorted names directly in ``folder``."""
+        if self._is_connected():
+            return sorted(
+                _name_of(item)
+                for item in self._items(self.target, folder, filesOnly=True)
+            )
         result = self._run("lsf", ["--files-only"], [self._address(folder)])
         if result.returncode in _NOT_FOUND_CODES:
             return []
@@ -337,6 +583,10 @@ class Remote:
         A size of -1 means unknown; a name seen twice with different
         sizes also maps to -1.
         """
+        if self._is_connected():
+            return _sizes_of(
+                self._items(self.target, folder, filesOnly=True)
+            )
         result = self._run(
             "lsjson",
             ["--files-only", "--no-modtime", "--no-mimetype"],
@@ -348,24 +598,27 @@ class Remote:
             data = json.loads(result.stdout.decode("utf-8"))
         except (ValueError, UnicodeDecodeError, RecursionError) as exc:
             raise RemoteError("invalid rclone output") from exc
-        if not isinstance(data, list):
+        return _sizes_of(data)
+
+    def _items(
+        self, target: str, folder: str, **options: bool
+    ) -> list[dict[str, Any]]:
+        """Return what is directly in ``folder``, with the running rclone."""
+        try:
+            answer = self._call(
+                "operations/list",
+                {
+                    "fs": target,
+                    "remote": folder,
+                    "opt": {**_NAMES_ONLY, **options},
+                },
+            )
+        except RemoteNotFoundError:
+            return []
+        items = answer.get("list")
+        if not isinstance(items, list):
             raise RemoteError("invalid rclone output")
-        found: dict[str, int] = {}
-        for item in data:
-            if (
-                not isinstance(item, dict)
-                or not isinstance(item.get("Name"), str)
-                or not _is_int(item.get("Size"))
-                or item["Size"] < -1
-            ):
-                raise RemoteError("invalid rclone output")
-            name = item["Name"]
-            size = item["Size"]
-            if name in found and found[name] != size:
-                found[name] = -1
-            elif name not in found:
-                found[name] = size
-        return found
+        return items
 
     def is_empty(self) -> bool:
         """Return whether the target holds nothing.
@@ -383,6 +636,12 @@ class Remote:
 
     def _listing(self, address: str) -> list[bytes]:
         """Return the raw names of files and folders at ``address``."""
+        if self._is_connected():
+            return [
+                os.fsencode(_name_of(item))
+                + (b"/" if item.get("IsDir") else b"")
+                for item in self._items(address, "")
+            ]
         result = self._run("lsf", [], [address])
         if result.returncode in _NOT_FOUND_CODES:
             return []
@@ -452,11 +711,77 @@ class Remote:
             if is_error:
                 last_error = text or last_error
         text = last_error or last
-        if ended := _RECONNECT_RE.search(text):
-            return AccessEndedError(ended[1])
-        if _REFUSED_RE.search(text):
-            return AccessEndedError(None)
-        return RemoteError(_shorten(f"{message}: {text}") if text else message)
+        return _explained(text, f"{message}: {text}" if text else message)
+
+
+def _explained(text: str, message: str) -> RemoteError:
+    """Return the error for a text of rclone, by default with ``message``."""
+    if ended := _RECONNECT_RE.search(text):
+        return AccessEndedError(ended[1])
+    if _REFUSED_RE.search(text):
+        return AccessEndedError(None)
+    return RemoteError(_shorten(message))
+
+
+def _environment() -> dict[str, str]:
+    """Return the variables for a running rclone.
+
+    As for the commands, the settings of the user apply, but nobody else
+    may give it orders. A filter could hide a newer index, so none applies.
+    """
+    return {
+        key: value
+        for key, value in os.environ.items()
+        if key != "RCLONE_RC" and not key.startswith(_DROPPED_VARIABLES)
+    }
+
+
+def _check_clean_up(
+    control: Control, started: float, seconds: float | None
+) -> None:
+    """Raise if a call of the clean-up is not wanted or takes too long."""
+    if seconds is None:
+        seconds = _CLEAN_UP_CALL_SECONDS
+    if control.deleting and (
+        control.clean_up_skipped or time.monotonic() - started > seconds
+    ):
+        raise RemoteError("rclone took too long")
+
+
+def _name_of(item: Any) -> str:
+    """Return the name in an entry of a list of rclone."""
+    if not isinstance(item, dict) or not isinstance(item.get("Name"), str):
+        raise RemoteError("invalid rclone output")
+    return item["Name"]
+
+
+def _size_of(item: Any) -> int:
+    """Return the size in what rclone tells about one file."""
+    if (
+        not isinstance(item, dict)
+        or not _is_int(item.get("Size"))
+        or item["Size"] < 0
+        or item.get("IsDir") is not False
+    ):
+        raise RemoteError("invalid rclone output")
+    return item["Size"]
+
+
+def _sizes_of(items: Any) -> dict[str, int]:
+    """Return ``{name: size}`` for a list of rclone, as in ``sizes``."""
+    if not isinstance(items, list):
+        raise RemoteError("invalid rclone output")
+    found: dict[str, int] = {}
+    for item in items:
+        name = _name_of(item)
+        size = item.get("Size")
+        if not _is_int(size) or size < -1:
+            raise RemoteError("invalid rclone output")
+        if name in found and found[name] != size:
+            found[name] = -1
+        elif name not in found:
+            found[name] = size
+    return found
 
 
 def _log_text(line: str) -> tuple[str, bool]:
@@ -504,8 +829,6 @@ def _watch(
     except FileNotFoundError as exc:
         raise RemoteError("rclone is not installed") from exc
     started = time.monotonic()
-    if clean_up_seconds is None:
-        clean_up_seconds = _CLEAN_UP_CALL_SECONDS
 
     def on_line(line: bytes) -> bool:
         """Pass a line on; one that is used up shows that rclone works."""
@@ -520,11 +843,7 @@ def _watch(
     def check() -> None:
         """Stop for a cancel, or if a call of the clean-up hangs."""
         control.check()
-        if control.deleting and (
-            control.clean_up_skipped
-            or time.monotonic() - started > clean_up_seconds
-        ):
-            raise RemoteError("rclone took too long")
+        _check_clean_up(control, started, clean_up_seconds)
 
     try:
         sinks = {

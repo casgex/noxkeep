@@ -20,6 +20,8 @@ from PySide6.QtWidgets import (
     QPushButton,
     QStyle,
     QStyleOptionButton,
+    QStyleOptionViewItem,
+    QStyledItemDelegate,
     QVBoxLayout,
     QWidget,
 )
@@ -174,13 +176,30 @@ class NeonButton(QPushButton):
             ])
 
 
+def _check_mark(painter: QPainter, box: QRectF) -> None:
+    """Draw the mark of a ticked box."""
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(QPen(QColor(theme.BLACK), 2.2))
+    painter.drawPolyline([
+        QPointF(box.left() + 3.5, box.center().y()),
+        QPointF(box.center().x() - 1, box.bottom() - 4),
+        QPointF(box.right() - 3, box.top() + 4),
+    ])
+
+
+def _part_mark(painter: QPainter, box: QRectF) -> None:
+    """Draw the mark of a partly ticked box."""
+    painter.fillRect(box.adjusted(4, 4, -4, -4), QColor(theme.YELLOW))
+
+
 class NeonCheck(QCheckBox):
     """A box with a check mark, which a style sheet cannot draw."""
 
     def paintEvent(self, event) -> None:
         """Draw the mark over the box."""
         super().paintEvent(event)
-        if not self.isChecked():
+        state = self.checkState()
+        if state == Qt.CheckState.Unchecked:
             return
         option = QStyleOptionButton()
         self.initStyleOption(option)
@@ -188,14 +207,34 @@ class NeonCheck(QCheckBox):
             QStyle.SubElement.SE_CheckBoxIndicator, option, self
         ))
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setPen(QPen(QColor(theme.BLACK), 2.2))
-        painter.drawPolyline([
-            QPointF(box.left() + 3.5, box.center().y()),
-            QPointF(box.center().x() - 1, box.bottom() - 4),
-            QPointF(box.right() - 3, box.top() + 4),
-        ])
+        if state == Qt.CheckState.Checked:
+            _check_mark(painter, box)
+        else:
+            _part_mark(painter, box)
         painter.end()
+
+
+class NeonBoxes(QStyledItemDelegate):
+    """The marks of the boxes in a list: ticked, or only partly."""
+
+    def paint(self, painter: QPainter, option, index) -> None:
+        """Draw the row, then the mark over its box."""
+        super().paint(painter, option, index)
+        item = QStyleOptionViewItem(option)
+        self.initStyleOption(item, index)
+        features = QStyleOptionViewItem.ViewItemFeature
+        if not item.features & features.HasCheckIndicator:
+            return
+        box = QRectF(item.widget.style().subElementRect(
+            QStyle.SubElement.SE_ItemViewItemCheckIndicator,
+            item, item.widget,
+        ))
+        painter.save()
+        if item.checkState == Qt.CheckState.Checked:
+            _check_mark(painter, box)
+        elif item.checkState == Qt.CheckState.PartiallyChecked:
+            _part_mark(painter, box)
+        painter.restore()
 
 
 class NeonCombo(QComboBox):

@@ -72,6 +72,14 @@ QHeaderView::section {{
     border-bottom: 1px solid {CYAN}; border-right: 1px solid {LINE};
     padding: 5px 8px;
 }}
+QTreeView::indicator {{
+    width: 14px; height: 14px; border: 1px solid {CYAN};
+    background: {BLACK};
+}}
+QTreeView::indicator:checked {{
+    background: {YELLOW}; border: 1px solid {YELLOW};
+}}
+QTreeView::indicator:indeterminate {{ border: 1px solid {YELLOW}; }}
 QMenu {{
     background: {PANEL}; border: 1px solid {CYAN}; padding: 6px 0;
 }}
@@ -88,6 +96,7 @@ QCheckBox::indicator {{
 QCheckBox::indicator:checked {{
     background: {YELLOW}; border: 1px solid {YELLOW};
 }}
+QCheckBox::indicator:indeterminate {{ border: 1px solid {YELLOW}; }}
 QCheckBox::indicator:disabled {{ border-color: {LINE}; }}
 QCheckBox:focus {{ color: {YELLOW}; }}
 QPushButton {{
@@ -222,6 +231,9 @@ _SIGNS: dict[str, tuple[tuple, ...]] = {
                (4, 15, 4, 20, 18, 20, 20, 18, 20, 15)),
     "restore": ((12, 4, 12, 16), (7, 11, 12, 16, 17, 11),
                 (4, 15, 4, 20, 18, 20, 20, 18, 20, 15)),
+    "import": ((8, 15, 5, 15, 3, 13, 3, 10, 5, 8, 7, 8, 9, 4, 14, 4, 17, 8,
+                19, 8, 21, 10, 21, 13, 19, 15, 16, 15),
+               (12, 10, 12, 20), (8.5, 17, 12, 20.5, 15.5, 17)),
     "delete": ((4, 7, 20, 7), (9, 7, 9, 4, 15, 4, 15, 7),
                (6, 7, 7, 20, 17, 20, 18, 7), (10, 11, 10, 16),
                (14, 11, 14, 16)),
