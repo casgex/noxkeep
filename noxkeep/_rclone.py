@@ -27,6 +27,13 @@ _CALL_SECONDS = 120
 _COPY_SECONDS = 24 * 60 * 60
 _STATS_SECONDS = 0.5
 _END_SECONDS = 5
+# Bigger pieces send big files faster. rclone keeps one piece of each file in
+# memory.
+_SEND_OPTIONS = (
+    "--drive-chunk-size=32M",
+    "--drive-upload-cutoff=32M",
+    "--onedrive-chunk-size=40M",
+)
 _numbers = itertools.count(1)
 
 
@@ -205,6 +212,52 @@ class _Rclone:
     ) -> None:
         """Copy one file; both places are an rclone target and a name.
 
+        More about it in ``_copy``.
+        """
+        self._copy(
+            "operations/copyfile",
+            {
+                "srcFs": source[0],
+                "srcRemote": source[1],
+                "dstFs": target[0],
+                "dstRemote": target[1],
+                "_config": settings,
+            },
+            meanwhile,
+            on_bytes,
+        )
+
+    def copy_id(
+        self,
+        source: tuple[str, str],
+        target: str,
+        meanwhile: Callable[[], None],
+        on_bytes: Callable[[int], None] | None = None,
+    ) -> None:
+        """Copy one file of Google Drive to the local path ``target``.
+
+        ``source`` is an rclone target and an ID. More in ``_copy``.
+        """
+        self._copy(
+            "backend/command",
+            {
+                "command": "copyid",
+                "fs": source[0],
+                "arg": [source[1], target],
+            },
+            meanwhile,
+            on_bytes,
+        )
+
+    def _copy(
+        self,
+        path: str,
+        params: dict[str, Any],
+        meanwhile: Callable[[], None],
+        on_bytes: Callable[[int], None] | None,
+    ) -> None:
+        """Send an order that copies one file, and wait until it is done.
+
         ``meanwhile`` is called about ten times a second, ``on_bytes`` when
         more has been copied. When this ends, also with an error, rclone no
         longer works on the file.
@@ -230,19 +283,7 @@ class _Rclone:
                 on_bytes(copied)
 
         try:
-            self.call(
-                "operations/copyfile",
-                {
-                    "srcFs": source[0],
-                    "srcRemote": source[1],
-                    "dstFs": target[0],
-                    "dstRemote": target[1],
-                    "_config": settings,
-                    "_group": group,
-                },
-                _COPY_SECONDS,
-                look,
-            )
+            self.call(path, {**params, "_group": group}, _COPY_SECONDS, look)
         except _RefusedError:
             raise
         except BaseException:
@@ -284,13 +325,25 @@ def _running(
     control: Control,
     options: tuple[str, ...] = (),
     environment: dict[str, str] | None = None,
+    *,
+    own_settings: bool = False,
 ) -> Iterator[_Rclone]:
-    """Run an rclone with the settings of the user."""
+    """Run an rclone with the settings of the user.
+
+    With ``own_settings`` it has new, empty ones instead, which are gone
+    with it.
+    """
     with (
         tempfile.TemporaryDirectory(
             prefix="noxkeep-", dir=_private_place()
         ) as temp,
-        _Rclone(Path(temp), None, control, options, environment) as rclone,
+        _Rclone(
+            Path(temp),
+            Path(temp, "rclone.conf") if own_settings else None,
+            control,
+            options,
+            environment,
+        ) as rclone,
     ):
         yield rclone
 

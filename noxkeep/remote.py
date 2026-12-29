@@ -13,7 +13,12 @@ from typing import Any, Callable, Iterator, TypeVar
 
 from noxkeep._files import write_all
 from noxkeep import _rclone as _running_rclone
-from noxkeep._rclone import _Rclone, _RefusedError, _running
+from noxkeep._rclone import (
+    _SEND_OPTIONS,
+    _Rclone,
+    _RefusedError,
+    _running,
+)
 from noxkeep.control import Control
 from noxkeep.errors import (
     AccessEndedError,
@@ -49,8 +54,10 @@ _CLEAN_UP_CALL_SECONDS = 20
 _DELETE_MANY_SECONDS = 60
 # rclone gives this advice in every message about an access that has ended.
 # The message can also have text of the server, so only a possible name counts.
+# With an option such as ``_SEND_OPTIONS``, rclone adds a mark to the name.
 _RECONNECT_RE = re.compile(
-    r'"rclone config reconnect ([\w.+@](?:[\w.+@ -]{0,98}[\w.+@-])?):"'
+    r'"rclone config reconnect ([\w.+@](?:[\w.+@ -]{0,98}[\w.+@-])?)'
+    r'(?:\{[\w-]{1,10}\})?:"'
 )
 # Google and Microsoft refuse an access that did not run out yet, for example
 # because the user took it back. rclone gives no advice then.
@@ -113,13 +120,25 @@ class Remote:
             running = contextlib.nullcontext(rclone)
         else:
             running = _running(
-                self.control or Control(), environment=_environment()
+                self.control or Control(),
+                _SEND_OPTIONS,
+                environment=_environment(),
             )
         with running as self._rclone:
             try:
                 yield
             finally:
                 self._rclone = None
+
+    @property
+    def shares_access(self) -> bool:
+        """Whether several files can be sent at the same time.
+
+        Without one running rclone, each file has its own. Several of them
+        could renew the access to the cloud at once, and some clouds take
+        the token for that only once.
+        """
+        return self.local_path is not None or self._rclone is not None
 
     def _is_connected(self) -> bool:
         """Return whether to give orders to the running rclone.
@@ -188,7 +207,7 @@ class Remote:
         else:
             result = self._run(
                 "copyto",
-                ["--ignore-times"],
+                ["--ignore-times", *_SEND_OPTIONS],
                 [str(local), self._address(name)],
             )
             if result.returncode in _NOT_FOUND_CODES:
@@ -248,7 +267,7 @@ class Remote:
         returncode, errors = _watch(
             self._command(
                 "copyto",
-                ["--ignore-times", *_STATS_OPTIONS],
+                ["--ignore-times", *_SEND_OPTIONS, *_STATS_OPTIONS],
                 [str(local), self._address(name)],
             ),
             control,

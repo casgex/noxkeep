@@ -47,6 +47,7 @@ Tested with PySide6 6.11 on Fedora with KDE.
 - A file changed less than a minute before an upload is sent again by the next one, even if it did not change after that.
 - Only files on btrfs, ext4, xfs or f2fs can be left out. From other places, such as most USB sticks and network folders, every upload sends all files again.
 - `unchanged` does not mean that the copy in the cloud was opened and checked. Only its presence and size are compared. Use `upload --again` when you doubt the copy in the cloud: it sends all given files again.
+- The window encrypts and sends up to 8 files at the same time. Very big files go alone. The commands send one file after the other to a cloud, and up to 8 at the same time to a local folder. The encrypted copies need free disk space for a moment; if there is not enough for all, fewer files are sent at once. The window shows the name of one of them, but the numbers count all.
 - An upload that breaks off changes nothing in the vault.
 - Files deleted on this computer stay in the vault until you [delete](#delete-files) them there too.
 - Only one computer at a time may upload, delete or make folders.
@@ -65,7 +66,7 @@ Choose **Automatic uploads…** in the menu of the window and add the folders, f
 - Your passphrase is never saved. You type it once each time you open Noxkeep.
 - **There are no old versions.** If a virus or a mistake damages your files, the damaged ones would replace the good copies in the vault. So Noxkeep stops and asks you first when at least 20 files of a folder that are in the vault have changed, and these are a quarter of them or more, or at least 500. Look at your files before you press **Upload anyway**, which counts once. It cannot notice a few damaged files, so do not keep your only copies in the vault.
 - A large upload is saved in the vault about every 5 minutes. If it is interrupted, only the last minutes are sent again.
-- If you upload, restore or change something yourself, the automatic upload stops and goes on a minute later. A file that was being sent starts again.
+- If you upload, restore or change something yourself, the automatic upload stops and goes on a minute later. Files that were being sent start again.
 - If the cloud refuses a file, for example because it is full, the other files are still uploaded. **Details…** has the reason.
 - Without a network, Noxkeep tries again every 15 minutes.
 - A message on the desktop appears only if Noxkeep needs you: many files have changed, the sign-in has ended, nothing worked for a day, the cloud has refused files for a day, or there is a problem with the vault.
@@ -83,7 +84,14 @@ Choose **Import from the cloud…** in the menu of the window. Noxkeep lists wha
 - You can cancel at any time. What was imported is saved about every 5 minutes and stays in the vault. Import again to go on with the rest.
 - The folder of the vault itself and files that end with `.cvlt` are left out.
 - OneDrive lets no other program into its Personal Vault, even while it is unlocked. The window says that it is left out. To import those files, move them to a normal folder in OneDrive first.
-- It does not work with Google Drive yet, and there is no import for a vault in a local folder.
+- There is no import for a vault in a local folder.
+
+With **Google Drive**, some things are different:
+
+- Noxkeep normally only sees its own files there. So each import asks you to sign in once more in the browser, with the same account. This second access can read all files in your Google Drive but change nothing. Noxkeep does not save this extra sign-in and forgets it after the import. The normal access to your vault stays unchanged.
+- Google Docs, Sheets, Slides and Drawings are converted to `.docx`, `.xlsx`, `.pptx` and `.svg`. They can look a little different and have no history of earlier versions, so check important ones before you delete an original. Other Google files, such as Forms and Sites, have no such format; the window names them as left out.
+- Google Drive allows several files with the same name in one folder. They all come along, and the others get a number, for example `report (2).pdf`. Folders with the same name become one folder.
+- Shortcuts are left out, and so is everything that is not in "My Drive": files that others share with you, and the folders under "Computers".
 
 ## Folders
 
@@ -184,10 +192,12 @@ After that, create the vault:
 - An ID from before, whose Google app is in "Testing", works too, but its sign-in ends after a week. See [Sign in again](#sign-in-again). A new ID does not see the files of the old one.
 - rclone keeps the access and the client secret in its configuration file, usually `~/.config/rclone/rclone.conf`. Never share that file. `rclone config` also shows them on the screen.
 - **Do not take the access back in your Google account while you need the vault.** The help of rclone says that the permission for the files made with this ID then ends too, and Google does not say if a new sign-in brings it back. Your files stay in Google Drive, and you can still download the vault folder on its website.
+- For an [import](#import-from-the-cloud), you sign in once more and allow reading all your files. Noxkeep forgets this sign-in afterwards, but Google goes on listing the permission in your Google account. Do not remove it there: Google then takes back all access of your ID at once, also the one to your vault.
+- Google allows 100 sign-ins for each ID and ends the oldest one when there are more. So after about 100 imports, your vault can ask you to [sign in again](#sign-in-again).
 - If you cancel in the window, also close the sign-in page in the browser.
 - Do not rename, move or delete anything inside the cloud folder.
 
-The automatic tests use a stand-in for Google. In small trials with the real Google, the guide in the window, creating a vault, an upload and signing in again worked.
+The automatic tests use a stand-in for Google. In small trials with the real Google, the guide in the window, creating a vault, an upload, signing in again and an import worked.
 
 ## Other clouds
 

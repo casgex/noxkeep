@@ -66,6 +66,10 @@ this; Noxkeep never sees your password.
 
 Only the access is renewed. Nothing else in the settings of rclone \
 changes."""
+IMPORT = """Noxkeep only sees its own files in your Google Drive. To import \
+others, sign in once more, with the same account.
+
+This access can only read, and Noxkeep forgets it after the import."""
 
 
 def _address(url: str, name: str) -> QLineEdit:
@@ -333,8 +337,21 @@ class ConnectPage(QWidget):
 
     def show_renewal(self, account: str) -> None:
         """Show view 5 for the account whose sign-in has ended."""
-        self.title.setText("Sign in again")
-        self.renew_label.setText(RENEW.format(account=escape_text(account)))
+        self._show_sign_in(
+            "Sign in again",
+            RENEW.format(account=escape_text(account)),
+            "Sign in again",
+        )
+
+    def show_import_sign_in(self) -> None:
+        """Show view 5 for the access that an import needs."""
+        self._show_sign_in("Import from Google Drive", IMPORT, "Sign in")
+
+    def _show_sign_in(self, title: str, text: str, action: str) -> None:
+        """Show view 5 with these texts."""
+        self.title.setText(title)
+        self.renew_label.setText(text)
+        self.renew_button.setText(action)
         self.views.setCurrentIndex(5)
 
     def show_choice(self) -> None:

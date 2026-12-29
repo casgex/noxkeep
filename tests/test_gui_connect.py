@@ -864,6 +864,26 @@ class ConnectPageTests(unittest.TestCase):
             widget(self.page, QPushButton, "renewBackButton").text(),
             "Back")
 
+    def test_show_import_sign_in(self):
+        self.page.show_import_sign_in()
+        self.assertEqual(self.views().currentIndex(), 5)
+        self.assertEqual(self.page.title.text(), "Import from Google Drive")
+        self.assertIn(
+            "This access can only read", self.page.renew_label.text()
+        )
+        self.assertEqual(self.page.renew_button.text(), "Sign in")
+        sent = []
+        self.page.renew_wanted.connect(lambda: sent.append("sign in"))
+        self.page.back_wanted.connect(lambda: sent.append("back"))
+        self.page.renew_button.click()
+        self.page.show_waiting()
+        self.page.show_url("https://example.test/signin")
+        self.assertEqual(self.page.wait_label.text(), RENEW_WAIT_TEXT)
+        self.page.show_error("No")
+        self.assertEqual(self.views().currentIndex(), 5)
+        self.page.renew_back_button.click()
+        self.assertEqual(sent, ["sign in", "back"])
+
     def test_show_renewal_keeps_banner_text(self):
         self.page.show_problem("Still here")
         self.page.show_renewal("bob@example.test")

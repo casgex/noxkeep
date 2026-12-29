@@ -4,6 +4,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 try:
     from PySide6.QtCore import QModelIndex, Qt, qInstallMessageHandler
+    from PySide6.QtGui import Qt as GuiQt, QTextDocument
     from PySide6.QtTest import QAbstractItemModelTester, QTest
     from PySide6.QtWidgets import (
         QApplication,
@@ -261,6 +262,50 @@ class ImportPageTests(unittest.TestCase):
             shown(["a\nb", "<b>", "c", "d", "e"]),
             text + "a\\x0ab, <b>, c and 2 more",
         )
+
+    def test_files_without_office_format_are_named(self):
+        def shown(names, files=("a",)):
+            page = self.page = self.make(
+                CloudListing([CloudFile(f, 1, 0) for f in files], [], None,
+                             unsupported=names)
+            )
+            self.assertEqual(
+                page.unsupportedBanner.isVisible(), bool(names)
+            )
+            self.assertTrue(page.unreadableBanner.isHidden())
+            return page.unsupportedBanner.text()
+
+        self.assertEqual(shown([]), "")
+        self.assertEqual(self.page.unsupportedBanner.toolTip(), "")
+        text = "No Office format, so left out: "
+        self.assertEqual(shown(["Form"], ()), text + "Form")
+        self.assertEqual(self.page.emptyLabel.text(),
+                         "There is nothing to import.")
+        self.assertEqual(
+            shown(["a\nb", "<b>", "c", "d", "e", "f", "g"]),
+            text + "a\\x0ab, <b>, c and 4 more",
+        )
+
+    def test_all_names_that_are_left_out_are_in_the_tool_tip(self):
+        names = ["<b>x</b>", "a\nb", "&lt;", "<img src='x'>"]
+        shown = ["<b>x</b>", "a\\x0ab", "&lt;", "<img src='x'>"]
+        many = [f"n{number}" for number in range(62)]
+        for given, expected in (
+            (names, shown),
+            (many[:50], many[:50]),
+            (many, [*many[:50], "and 12 more"]),
+        ):
+            page = self.make(CloudListing(
+                [], [], None, unreadable=given, unsupported=given
+            ))
+            for banner in (page.unreadableBanner, page.unsupportedBanner):
+                # What Qt shows for it.
+                document = QTextDocument()
+                document.setHtml(banner.toolTip())
+                self.assertTrue(GuiQt.mightBeRichText(banner.toolTip()))
+                self.assertEqual(
+                    document.toPlainText().split("\n"), expected
+                )
 
     def test_empty_account(self):
         page = self.make(listing([]))

@@ -83,6 +83,22 @@ class AccessEndedError(RemoteError):
         self.account = account
 
 
+class SignInNeededError(RemoteError):
+    """The import needs an access of its own to the cloud account."""
+
+
+class ReadingEndedError(AccessEndedError):
+    """The access for an import has ended; not the one of the vault."""
+
+    def __init__(self) -> None:
+        """Create the error; there is no account to renew."""
+        RemoteError.__init__(
+            self,
+            "the sign-in for this import has ended; choose the import again",
+        )
+        self.account = None
+
+
 class VaultStateError(VaultError):
     """The vault folder is missing, incomplete, damaged, already exists
     or is in use, or the vault was changed by another computer."""

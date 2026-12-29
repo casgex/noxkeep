@@ -666,6 +666,7 @@ class BackgroundTestCase(BackgroundTools):
             return real(vault, *args, leave=leave, **options)
 
         with (
+            patch.object(vault_module, "_FILES_AT_ONCE", 1),
             patch.object(vault_module, "_PART_SECONDS", 0),
             patch.object(Vault, "upload_part", once),
         ):

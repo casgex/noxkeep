@@ -27,7 +27,7 @@ from noxkeep.errors import (
 from noxkeep.importing import import_all
 from noxkeep.remote import Remote
 from noxkeep.source import CloudSource
-from noxkeep.vault import create_vault, recover_vault
+from noxkeep.vault import Vault, create_vault, recover_vault
 
 from tests.test_vault import VaultTestCase
 
@@ -604,6 +604,65 @@ class VaultConnectedTestCase(ConnectedCase):
         self.cloud_dir = self.cloud_dir / "v"
         self.assertEqual(self.cloud_object_names(), [])
         self.assertEqual(self.open_it().list_files(), [])
+
+    def test_one_file_at_a_time_without_a_running_rclone(self):
+        """Several could renew the access to a cloud at the same time."""
+        source = self.make_tree(
+            self.root / "sources/s", {f"{i}": b"%d" % i for i in range(4)}
+        )
+        self.create(cloud="mine:v")
+        cloud, local = self.open_it(), self.open_it()
+        local.remote = Remote(str(self.cloud_dir / "v"))
+        real = Vault._upload_file
+        lock = threading.Lock()
+        active, most = [], []
+
+        def upload(vault, job):
+            with lock:
+                active.append(job)
+                most.append(len(active))
+            time.sleep(0.2)
+            real(vault, job)
+            with lock:
+                active.remove(job)
+
+        with patch.object(Vault, "_upload_file", upload):
+            for vault, control, expected in (
+                (cloud, None, 1), (cloud, Control(), 4), (local, None, 4),
+            ):
+                most.clear()
+                with self.subTest(target=vault.remote.target, most=expected):
+                    report = vault.upload(source, again=True, control=control)
+                    self.assertEqual(len(report.done), 4)
+                    self.assertEqual(max(most), expected)
+
+    def test_cancel_an_upload(self):
+        """With one running rclone, and with one for each file."""
+        source = self.make_tree(
+            self.root / "sources/s",
+            {f"{i}": bytes(1_000_000) for i in range(20)},
+        )
+        self.create(cloud="mine:v")
+        connected = self.open_it()
+        self.cloud_dir = self.cloud_dir / "v"
+        single = self.open_it()
+        single.remote = Remote(str(self.cloud_dir))
+        self.environment(RCLONE_BWLIMIT="1M")
+        for vault, commands in ((connected, 1), (single, 8)):
+            before = self.cloud_snapshot()
+            control = Control()
+            starts = self.starts()
+            timer = threading.Timer(1, control.cancel)
+            timer.start()
+            start = time.monotonic()
+            with self.subTest(commands=commands):
+                with self.assertRaises(CancelledError):
+                    vault.upload(source, control=control)
+                self.assertLess(time.monotonic() - start, 6)
+                self.assertGreaterEqual(len(starts), commands)
+                self.assertEqual(self.cloud_snapshot(), before)
+                self.assertEqual(vault.warnings, [])
+                self.assert_work_empty()
 
 
 if __name__ == "__main__":

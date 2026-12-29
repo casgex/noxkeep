@@ -157,9 +157,10 @@ def narrow_column(
     return inner
 
 
-def tool_tip(text: str) -> str:
-    """Return ``text`` so that Qt shows it as it is, never as HTML."""
-    return f"<qt>{html.escape(escape_text(text))}</qt>"
+def tool_tip(*lines: str) -> str:
+    """Return ``lines`` so that Qt shows them as they are, never as HTML."""
+    text = "<br>".join(html.escape(escape_text(line)) for line in lines)
+    return f"<qt>{text}</qt>"
 
 
 class ElidedLabel(QLabel):

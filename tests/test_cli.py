@@ -207,9 +207,12 @@ class CliInitTest(CliTestCase):
                 shown += self.read_until(terminal, b"Repeat passphrase: ")
                 os.write(terminal, f"{PASS}\n".encode())
                 shown += self.read_until(terminal, b"vault opened")
-                for secret in (*words, PASS.encode()):
-                    if len(secret) > 5:
-                        self.assertNotIn(secret, shown)
+                self.assertNotIn(PASS.encode(), shown)
+                # "phrase" can be one of the words.
+                shown = re.sub(rb"(New|Repeat) passphrase: ", b"", shown)
+                for word in words:
+                    if len(word) > 5:
+                        self.assertNotIn(word, shown)
 
     def test_wrong_word_is_told_before_the_passphrase(self):
         """It is not taken for the end of the words."""

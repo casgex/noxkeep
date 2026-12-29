@@ -622,10 +622,10 @@ class Transfers(WindowTestCase):
         self.addCleanup(go_on.set)
         real = Remote.upload
 
-        def upload(remote, local, name):
+        def upload(remote, local, name, **options):
             if name.startswith("index/"):
                 go_on.wait(10)
-            real(remote, local, name)
+            real(remote, local, name, **options)
 
         note = self.write_file(self.root / "note", b"note")
         with patch.object(Remote, "upload", upload):

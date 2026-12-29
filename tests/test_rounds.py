@@ -36,8 +36,15 @@ class RoundBase(unchanged_tests.UnchangedBase):
             {f"f{i:03d}": b"file %d" % i for i in range(number)},
         )
 
+    def one_at_a_time(self):
+        """Handle one file after the other."""
+        patcher = patch.object(vault_module, "_FILES_AT_ONCE", 1)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def parts(self, seconds=0):
-        """End each part after ``seconds``."""
+        """End each part after ``seconds``, with one file at least."""
+        self.one_at_a_time()
         patcher = patch.object(vault_module, "_PART_SECONDS", seconds)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -103,7 +110,8 @@ class PartsTestCase(RoundBase):
         self.assertEqual(len(self.cloud_object_names()), 1)
 
     def refusing(self, *numbers):
-        """Return an upload that fails for some of the files."""
+        """Return an upload that fails for some of the files, by turn."""
+        self.one_at_a_time()
         real = Remote.upload
         count = 0
 
@@ -193,6 +201,7 @@ class PartsTestCase(RoundBase):
         self.assertEqual(len(self.cloud_object_names()), 5)
 
     def test_a_cloud_that_is_gone_ends_it_at_once(self):
+        self.one_at_a_time()
         source = self.docs(3)
         sent = []
 
@@ -330,6 +339,8 @@ class ManyChangesTestCase(RoundBase):
             self.vault.upload_part(source, leave=report.done)
 
     def test_damage_during_an_upload(self):
+        # Else the damage could also come while a file is encrypted.
+        self.one_at_a_time()
         source = self.docs(20)
         self.vault.upload_part(source)
         self.make_tree(source, {"a_new": b"n"})
@@ -507,7 +518,7 @@ class RoundTestCase(RoundBase):
 
         def slow(remote, local, name, **options):
             result = real(remote, local, name, **options)
-            if len(self.cloud_object_names()) == 2:
+            if len(self.cloud_object_names()) >= 2:
                 run.cancel()
             return result
 

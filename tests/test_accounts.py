@@ -14,14 +14,26 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import noxkeep.accounts as accounts
-from noxkeep.accounts import GOOGLE, Renewal, SignIn
+from noxkeep.accounts import (
+    GOOGLE,
+    ImportSignIn,
+    ReadAccess,
+    Renewal,
+    SignIn,
+)
 from noxkeep.control import Control
 from noxkeep.errors import AccessEndedError, CancelledError, RemoteError
 from noxkeep.index import Index, write_index
 from noxkeep.remote import Remote
 from noxkeep.vault import Vault
 
-from tests.fake_google import CLIENT_ID, CLIENT_SECRET, FakeGoogle
+from tests.fake_google import (
+    CLIENT_ID,
+    CLIENT_SECRET,
+    READ_REFRESH,
+    READ_TOKEN,
+    FakeGoogle,
+)
 from tests.fake_microsoft import (
     REFRESH,
     TOKEN,
@@ -1050,3 +1062,213 @@ class GoogleRenewalTests(RenewalTests):
         self.assertIn("is not switched on", str(self.error))
         self.assert_unchanged()
 
+
+class ImportSignInTests(SignInCase):
+    """A second access to the Google Drive of a vault, only to read."""
+
+    fake = FakeGoogle
+    account = (
+        f"[mine]\ntype = drive\nclient_id = {CLIENT_ID}\n"
+        f"client_secret = {CLIENT_SECRET}\nscope = drive.file\n"
+        "chunk_size = 16Mi\nroot_folder_id = root-id\nteam_drive = \n"
+        f'token = {{"access_token":"{TOKEN}","token_type":"Bearer",'
+        f'"refresh_token":"{REFRESH}","expiry":"2999-01-01T00:00:00Z"}}\n'
+    )
+    index = RenewalTests.index
+    assert_unchanged = RenewalTests.assert_unchanged
+
+    def setUp(self):
+        super().setUp()
+        self.microsoft.vault = VAULT
+        self.microsoft.content = {"f3": self.index(KEY)}
+        self.before = OTHER + self.account
+        self.write_settings(self.before)
+
+    def tearDown(self):
+        super().tearDown()
+        log = self.microsoft.log
+        self.assertNotIn("/revoke", [path for _method, path, _a in log])
+        self.assertEqual(
+            {method for method, _path, a in log if a} - {"GET"}, set()
+        )
+        self.assert_unchanged()
+
+    def attempt(self, target="mine:noxkeep"):
+        """Return a new attempt."""
+        return ImportSignIn(target)
+
+    def sign_in_with(self, target):
+        """Do a whole attempt for ``target``."""
+        self.sign_in, self.control = self.attempt(target), Control()
+        self.result = self.error = None
+        self.thread = threading.Thread(target=self._run)
+        play_browser(self.start())
+        self.finish()
+
+    def test_access(self):
+        self.assertIsNone(self.sign_in.access)
+        address, _page = play_browser(self.start())
+        self.finish()
+        self.assertEqual((self.result, self.error), ("mine", None))
+        self.assertIn(
+            "scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2F"
+            "drive.readonly&", address,
+        )
+        self.assertIn(f"client_id={CLIENT_ID}&", address)
+        settings = dict(self.sign_in.access.settings)
+        token = settings.pop("token")
+        self.assertIn(READ_TOKEN, token)
+        self.assertIn(READ_REFRESH, token)
+        self.assertEqual(settings, {
+            "client_id": CLIENT_ID, "client_secret": CLIENT_SECRET,
+            "root_folder_id": "root-id", "scope": "drive.readonly",
+        })
+        self.assertEqual(self.sign_in.access.vault, "f1")
+
+    def test_repr_has_no_secret(self):
+        access = ReadAccess(
+            {"token": "a-token", "client_secret": "b-secret"}, "f1"
+        )
+        for text in (repr(access), str(access), f"{[access]}"):
+            self.assertNotIn("a-token", text)
+            self.assertNotIn("b-secret", text)
+
+    def test_secrets_are_in_no_command_line(self):
+        seen = []
+        real = subprocess.Popen
+
+        def popen(command, *args, **kwargs):
+            seen.append(" ".join(command))
+            return real(command, *args, **kwargs)
+
+        with patch.object(subprocess, "Popen", popen):
+            play_browser(self.start())
+            self.finish()
+        self.assertIsNone(self.error)
+        self.assertGreater(len(seen), 3)
+        for secret in (READ_TOKEN, READ_REFRESH, CLIENT_SECRET, CLIENT_ID):
+            self.assertNotIn(secret, "\n".join(seen))
+
+    def test_another_account(self):
+        fake = self.microsoft
+        fake.foreign = True
+
+        def refused():
+            self.sign_in_with("mine:noxkeep")
+            self.assertIsInstance(self.error, RemoteError)
+            self.assertIn("not in this account", str(self.error))
+            self.assertIsNone(self.sign_in.access)
+
+        refused()
+        index = fake.put_folder("index", fake.put_folder("noxkeep"))
+        refused()
+        # A copy opens with the key, but it is not the vault.
+        fake.put("000000000001.cvlt", self.index(KEY), index)
+        refused()
+
+    def test_vault_that_its_own_access_does_not_find(self):
+        """Nobody has to sign in for that."""
+        for vault in ([], VAULT[:1]):
+            with self.subTest(vault):
+                self.microsoft.vault = vault
+                self.sign_in, self.control = self.attempt(), Control()
+                self.thread = threading.Thread(target=self._run)
+                self.thread.start()
+                self.finish()
+                self.assertIn("not in this account", str(self.error))
+                self.assertNotIn("/token", self.microsoft.requests)
+
+    def test_access_of_the_vault_has_ended(self):
+        self.microsoft.taken_back = True
+        for text in (self.before, self.before.replace("2999-", "2026-")):
+            self.before = text
+            self.write_settings(text)
+            self.microsoft.ended = {"drive.file"}
+            self.sign_in, self.control = self.attempt(), Control()
+            self.thread = threading.Thread(target=self._run)
+            self.thread.start()
+            self.finish()
+            self.assertIs(type(self.error), AccessEndedError)
+            self.assertEqual(self.error.account, "mine")
+            self.assertIn("reconnect mine:", str(self.error))
+
+    def test_an_id_that_could_change_the_order(self):
+        fake = self.microsoft
+        number = fake.put_folder("noxkeep")
+        fake.others["a,scope=drive"] = fake.others.pop(number)
+        self.sign_in_with("mine:noxkeep")
+        self.assertIn("invalid rclone output", str(self.error))
+
+    def test_other_folders_with_the_name_of_the_vault(self):
+        """The vault does not see those of the user, this access does."""
+        fake = self.microsoft
+        fake.vault = [
+            ("f0", "deep", "root"), ("f1", "noxkeep", "f0"), *VAULT[1:]
+        ]
+        for _ in range(2):
+            deep = fake.put_folder("deep")
+            fake.put_folder("index", fake.put_folder("noxkeep", deep))
+        fake.put_shortcut("deep", deep)
+        # The user can also make one beside the real one.
+        fake.put("000000000009.cvlt", b"x", fake.put_folder("index", "f1"))
+        # The user's come first, as they can in the real one.
+        items = fake._items
+        fake._items = lambda access: dict(reversed(items(access).items()))
+        for target in ("mine:deep/noxkeep", "mine:/deep/noxkeep/"):
+            with self.subTest(target):
+                self.sign_in_with(target)
+                self.assertEqual((self.result, self.error), ("mine", None))
+                self.assertEqual(self.sign_in.access.vault, "f1")
+    def test_vault_directly_in_the_account(self):
+        self.microsoft.vault = [
+            ("f2", "index", "root"), ("f3", "000000000001.cvlt", "f2")
+        ]
+        self.sign_in_with("mine:")
+        self.assertEqual((self.result, self.error), ("mine", None))
+        self.assertEqual(self.sign_in.access.vault, "")
+
+    def test_other_kinds_of_accounts(self):
+        for kind in ("onedrive", "webdav"):
+            self.before = f"[mine]\ntype = {kind}\n"
+            self.write_settings(self.before)
+            with self.subTest(kind):
+                self.sign_in, self.control = self.attempt(), Control()
+                self.thread = threading.Thread(target=self._run)
+                self.thread.start()
+                self.finish()
+                self.assertIs(type(self.error), RemoteError)
+                self.assertEqual(self.microsoft.requests, [])
+
+    def test_cancel_and_refusal(self):
+        self.start()
+        self.assertTrue(self.control.cancel())
+        self.finish()
+        self.assertIsInstance(self.error, CancelledError)
+        self.assertIsNone(self.sign_in.access)
+        self.sign_in, self.control = self.attempt(), Control()
+        self.thread = threading.Thread(target=self._run)
+        play_browser(self.start(), refuse=True)
+        self.finish()
+        self.assertIn("refused in the browser", str(self.error))
+        self.assertIsNone(self.sign_in.access)
+
+    def test_cancel_at_the_last_moment(self):
+        real = self.sign_in._save
+
+        def late(*args):
+            self.control.cancel()
+            return real(*args)
+
+        self.sign_in._save = late
+        play_browser(self.start())
+        self.finish()
+        self.assertIsInstance(self.error, CancelledError)
+        self.assertIsNone(self.sign_in.access)
+
+    def test_no_secret_in_an_error(self):
+        self.microsoft.token_error = "server_error"
+        play_browser(self.start())
+        self.finish()
+        self.assertIsInstance(self.error, RemoteError)
+        self.assertNotIn(CLIENT_SECRET, str(self.error))
+        self.assertNotIn("made-up", str(self.error))

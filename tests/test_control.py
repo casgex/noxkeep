@@ -196,15 +196,17 @@ class ControlTestCase(VaultTestCase):
         original = Remote.upload
         sent = {"count": 0}
 
-        def wrapper(self_remote, local, name):
-            result = original(self_remote, local, name)
+        def wrapper(self_remote, local, name, **options):
+            result = original(self_remote, local, name, **options)
             if not name.startswith("index/"):
                 sent["count"] += 1
                 if sent["count"] == 2:
                     control.cancel()
             return result
 
-        with patch.object(Remote, "upload", wrapper):
+        with patch.object(Remote, "upload", wrapper), patch.object(
+            vault_module, "_FILES_AT_ONCE", 1
+        ):
             with self.assertRaises(CancelledError):
                 vault.upload(source, control=control)
         self.assertEqual(sent["count"], 2)
@@ -456,7 +458,7 @@ class ControlTestCase(VaultTestCase):
         self.assertLessEqual(len(sending), 40)
         file_dones = [e.file_done for e in sending]
         self.assertGreater(max(file_dones), min(file_dones))
-        self.assertEqual(sending[-1].file_done, sending[-1].file_total)
+        self.assertEqual(events[-1].bytes_done, events[-1].bytes_total)
 
     # 14. RemoteError during upload with control ----------------------
 
@@ -470,11 +472,11 @@ class ControlTestCase(VaultTestCase):
         original = Remote.upload
         calls = {"count": 0}
 
-        def flaky(self_remote, local, name):
+        def flaky(self_remote, local, name, **options):
             calls["count"] += 1
             if calls["count"] == 2:
                 raise RemoteError("simulated failure on second object")
-            return original(self_remote, local, name)
+            return original(self_remote, local, name, **options)
 
         with patch.object(Remote, "upload", flaky):
             with self.assertRaises(RemoteError):
@@ -541,6 +543,11 @@ class ControlTestCase(VaultTestCase):
 
     def test_rclone_options_without_and_with_control(self):
         plain_args = self._fake_rclone_run(None)
+        # Files are sent in threads with a control; the index is not.
+        self.assertEqual(plain_args.count("copyto"), 2)
+        self.assertEqual(plain_args.count("--use-json-log"), 1)
+        last = len(plain_args) - plain_args[::-1].index("copyto")
+        plain_args = plain_args[last:]
         self.assertNotIn("--use-json-log", plain_args)
         self.assertNotIn("--stats", plain_args)
 
@@ -606,7 +613,7 @@ class ControlTestCase(VaultTestCase):
         refused = []
 
         def callback(progress):
-            if progress.step == "sending" and not refused:
+            if progress.step in ("encrypting", "sending") and not refused:
                 for control in (None, Control()):
                     with self.assertRaises(VaultStateError):
                         vault.list_files(control=control)
@@ -697,10 +704,10 @@ class ControlTestCase(VaultTestCase):
         control, answers = Control(), []
         real = Remote.upload
 
-        def upload(remote, local, name):
+        def upload(remote, local, name, **options):
             if name.startswith("index/"):
                 answers.append(control.cancel())
-            return real(remote, local, name)
+            return real(remote, local, name, **options)
 
         with patch.object(Remote, "upload", upload):
             report = vault.upload(
@@ -1069,15 +1076,15 @@ exit 1
         real = Remote.upload
         sent = []
 
-        def upload(remote, local, name):
-            real(remote, local, name)
+        def upload(remote, local, name, **options):
+            real(remote, local, name, **options)
             sent.append(name)
             if len(sent) == 2:
                 control.cancel()
 
         with patch.object(Remote, "upload", upload), patch.object(
             Remote, "delete", delete
-        ):
+        ), patch.object(vault_module, "_FILES_AT_ONCE", 1):
             with self.assertRaises(CancelledError):
                 vault.upload(source, control=control)
         return vault
@@ -1258,7 +1265,7 @@ exit 1
 
         def callback(progress):
             events.append(progress.step)
-            if progress.step == "sending":
+            if progress.step in ("encrypting", "sending"):
                 control.cancel()
 
         control = Control(callback)

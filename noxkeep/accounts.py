@@ -32,7 +32,8 @@ from noxkeep._rclone import (
 )
 from noxkeep.container import max_encrypted_size
 from noxkeep.control import Control
-from noxkeep.errors import RemoteError, renewal_command
+from noxkeep.errors import AccessEndedError, RemoteError, renewal_command
+from noxkeep.remote import _explained
 
 SIGN_IN_SECONDS = 15 * 60
 # The first rclone that tells the address for the browser.
@@ -43,6 +44,11 @@ _SCOPES = "Files.ReadWrite offline_access"
 # What the clouds answer if the vault belongs to somebody else.
 _OTHER_ACCOUNT_RE = re.compile(
     "directory not found|itemNotFound|accessDenied|notFound"
+)
+# What an access for an import takes from the settings of the account.
+_READING_KEPT = (
+    "client_id", "client_secret", "team_drive", "root_folder_id",
+    "resource_key",
 )
 _INDEX_RE = re.compile(r"[0-9]{12}\.cvlt")
 # rclone always uses this port.
@@ -560,10 +566,7 @@ class Renewal(SignIn):
             if self._is_ours(file):
                 return
             file.unlink()
-        raise RemoteError(
-            "your vault is not in this account; sign in with the "
-            "account that you used before. Nothing was changed."
-        )
+        raise _other_account()
 
     def _save(
         self, rclone: _Rclone, account: dict[str, str], control: Control
@@ -587,3 +590,120 @@ class Renewal(SignIn):
         if token != account["token"]:
             raise RemoteError("rclone could not save the new access")
         return self._account
+
+
+@dataclass(frozen=True, repr=False)
+class ReadAccess:
+    """An access that only reads, for one import; never saved."""
+
+    settings: dict[str, str]  # for rclone, with the token
+    vault: str  # the ID of the folder of the vault, "" for the top
+
+
+class ImportSignIn(Renewal):
+    """One attempt to get a ``ReadAccess`` for the account of a vault.
+
+    Nothing is written to the real settings of rclone. The access is never
+    revoked: that could also end the one of the vault.
+    """
+
+    # Set when ``run`` has ended well.
+    access: ReadAccess | None = None
+
+    def __init__(self, target: str) -> None:
+        """Prepare the attempt for the place of a vault."""
+        # The vault is known by its IDs here, not by its content.
+        super().__init__(target, lambda _file: False)
+        self._target = target
+        # The IDs of its folder ``index``, and of the folder with that.
+        self._indexes: set[str] = set()
+        self._vault = ""
+
+    def _prepare(self, folder: Path, control: Control) -> None:
+        """Take from the account what the second sign-in needs."""
+        super()._prepare(folder, control)
+        if self._cloud is not GOOGLE:
+            raise RemoteError("only Google Drive needs a sign-in to import")
+        self._parameters = {
+            key: value
+            for key, value in self._parameters.items()
+            if key in _READING_KEPT
+        }
+        self._parameters["scope"] = "drive.readonly"
+        with _Rclone(folder, None, control) as real:
+            try:
+                found = _folders_in(real, self._target)
+            except _RefusedError as exc:
+                text = str(exc)
+                if isinstance(_explained(text, text), AccessEndedError):
+                    raise AccessEndedError(self._account) from None
+                if not _OTHER_ACCOUNT_RE.search(text):
+                    raise
+                found = []
+        self._indexes = {number for name, number in found if name == "index"}
+        if not self._indexes:
+            raise _other_account()
+
+    def _check(self, rclone: _Rclone) -> None:
+        """Raise if the vault is not in this account.
+
+        Google Drive allows several folders with the same name. The access
+        of the vault sees only its own, but this one sees all. Only their
+        IDs tell which is the vault; another account can have a copy.
+        """
+        start = "new,skip_shortcuts=true"
+        # The ID of each place, and what it is for rclone.
+        places = [("", f"{start}:")]
+        for part in self._path.split("/"):
+            if part in ("", "."):
+                continue
+            places = [
+                (number, by_id(start, number))
+                for _above, place in places
+                for name, number in _folders_in(rclone, place)
+                if name == part
+            ]
+        for self._vault, place in places:
+            if any(
+                name == "index" and number in self._indexes
+                for name, number in _folders_in(rclone, place)
+            ):
+                return
+        raise _other_account()
+
+    def _save(
+        self, rclone: _Rclone, account: dict[str, str], control: Control
+    ) -> str:
+        """Keep the access in memory only."""
+        control.commit()
+        self.access = ReadAccess(
+            {**self._parameters, **account}, self._vault
+        )
+        return self._account
+
+
+def by_id(account: str, number: str) -> str:
+    """Return the rclone target of the folder of Google with this ID.
+
+    Other characters could change what the target means.
+    """
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", number):
+        raise RemoteError("invalid rclone output")
+    return f"{account},root_folder_id={number}:"
+
+
+def _folders_in(rclone: _Rclone, place: str) -> list[tuple[str, str]]:
+    """Return the name and ID of each folder directly in ``place``."""
+    answer = rclone.call(
+        "operations/list",
+        {"fs": place, "remote": "", "opt": {"dirsOnly": True}},
+    )
+    return [(entry["Name"], entry["ID"]) for entry in answer["list"]]
+
+
+def _other_account() -> RemoteError:
+    """Return the error for an account without the vault."""
+    return RemoteError(
+        "your vault is not in this account; sign in with the "
+        "account that you used before. Nothing was changed."
+    )

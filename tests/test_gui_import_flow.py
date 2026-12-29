@@ -3,6 +3,8 @@
 The cloud account is an rclone remote that leads to a temporary folder.
 """
 
+import configparser
+import contextlib
 import gc
 import os
 import threading
@@ -22,7 +24,13 @@ except ImportError as exc:
 import noxkeep.gui.app as app_module
 import noxkeep.importing as importing_module
 import noxkeep.vault as vault_module
-from noxkeep.errors import AccessEndedError, RemoteError
+from noxkeep.accounts import ReadAccess
+from noxkeep.errors import (
+    AccessEndedError,
+    ReadingEndedError,
+    RemoteError,
+    SignInNeededError,
+)
 from noxkeep.gui.connect import ConnectPage
 from noxkeep.gui.files import FilesPage
 from noxkeep.gui.importing import ImportPage, OfferPage
@@ -31,9 +39,12 @@ from noxkeep.gui.text import import_summary
 from noxkeep.gui.transfer import ProgressPage, ResultPage
 from noxkeep.remote import Remote
 from noxkeep.source import CloudSource
-from noxkeep.vault import Report
+from noxkeep.vault import Report, create_vault
 
+from tests.fake_google import CLIENT_ID, CLIENT_SECRET, READONLY, FakeGoogle
+from tests.fake_microsoft import REFRESH, TOKEN, play_browser
 from tests.test_gui_app import APP, PretendSignIn, WindowTestCase
+from tests.test_vault import FAST_PARAMS
 
 GO_ON = "What was imported is in your vault. Import again to go on."
 
@@ -53,8 +64,8 @@ class Blocked:
             check()
 
 
-class ImportFlow(WindowTestCase):
-    """Importing through the screens."""
+class ImportScreens(WindowTestCase):
+    """A vault in an account with files, and the way through an import."""
 
     def setUp(self):
         super().setUp()
@@ -141,6 +152,11 @@ class ImportFlow(WindowTestCase):
         """End each part of the import after one file."""
         self.replace(vault_module, "_FILES_AT_ONCE", 1)
         self.replace(vault_module, "_PART_SECONDS", 0)
+
+
+
+class ImportFlow(ImportScreens):
+    """Importing through the screens."""
 
     # -- the whole way ----------------------------------------------------
 
@@ -569,6 +585,455 @@ class ImportFlow(WindowTestCase):
             [entry.path for entry in self.open_it().list_files()],
             ["docs/a.txt"],
         )
+
+
+class PretendImportSignIn(PretendSignIn):
+    """Stands in for ``ImportSignIn``."""
+
+    access = None
+    # A weak reference to each access that was handed out.
+    made = []
+
+    def run(self, control):
+        name = super().run(control)
+        self.access = ReadAccess({"token": "made-up"}, "")
+        self.made.append(weakref.ref(self.access))
+        return name
+
+
+class ImportWithSignIn(ImportScreens):
+    """An account that needs a sign-in of its own, like Google Drive.
+
+    The stand-in source reads through the same alias account; only what
+    the window does with the source and its access is tested here.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.replace(app_module, "ImportSignIn", PretendImportSignIn)
+        self.sources = []
+        self.accesses = PretendImportSignIn.made = []
+        self.used = []
+        real_open = CloudSource.open
+
+        def make(target, access=None):
+            source = CloudSource(target)
+            source.access = access
+            self.sources.append(weakref.ref(source))
+            return source
+
+        @contextlib.contextmanager
+        def opened(source, control):
+            if source.access is None:
+                raise SignInNeededError("importing needs a sign-in")
+            self.used.append(id(source))
+            with real_open(source, control):
+                yield source
+
+        self.replace(app_module, "CloudSource", make)
+        self.replace(CloudSource, "open", opened)
+        # Python must not clean up by chance.
+        gc.disable()
+        self.addCleanup(gc.enable)
+
+    def asked(self, window=None):
+        """Return a window that asks for the sign-in of an import."""
+        window = window or self.opened()
+        self.press(window, "importEntry")
+        self.wait_page(window, ConnectPage)
+        self.assertEqual(window.page.title.text(), "Import from Google Drive")
+        return window
+
+    def sign_in(self, window, error=None):
+        """Press "Sign in" and let the sign-in end."""
+        self.press(window, "renewButton")
+        sign_in = PretendSignIn.latest
+        sign_in.error = error
+        sign_in.end.set()
+        return sign_in
+
+    def choosing(self, window=None):
+        window = self.asked(window)
+        self.sign_in(window)
+        self.wait_page(window, ImportPage)
+        return window
+
+    def assert_dropped(self):
+        """Nothing holds a source or its access any more."""
+        self.assertTrue(self.accesses)
+        APP.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        gc.collect()
+        self.assertEqual(
+            [r() for r in self.sources + self.accesses if r()], []
+        )
+
+    def test_one_sign_in_for_list_and_import(self):
+        window = self.choosing()
+        source = window._source
+        self.assertEqual(source.access.settings, {"token": "made-up"})
+        self.assertIsNone(PretendSignIn.latest.access)
+        del source
+        self.press(window, "startButton")
+        self.assertEqual(self.result(window)[0], "Import finished")
+        # The one without access, then listing and importing with it.
+        self.assertEqual(len(self.sources), 2)
+        self.assertEqual(len(self.used), 2)
+        self.assertEqual(self.used[0], self.used[1])
+        self.assert_dropped()
+        self.finish(window)
+        self.asked(window)
+
+    def test_back_from_the_sign_in(self):
+        window = self.asked()
+        self.press(window, "renewBackButton")
+        self.assertIsInstance(window.page, FilesPage)
+        self.assertEqual(self.text(window, "errorBannerText"), "")
+
+    def test_failed_and_cancelled_sign_in(self):
+        window = self.asked()
+        self.sign_in(window, RemoteError("not your vault"))
+        self.wait(lambda: window.task is None)
+        self.assertEqual(window.page.views.currentIndex(), 5)
+        self.assertEqual(window.page.error_banner.text(), "Not your vault")
+        self.press(window, "renewButton")
+        self.press(window, "cancelButton")
+        self.wait(lambda: window.task is None)
+        self.assertEqual(window.page.views.currentIndex(), 5)
+        self.assertIsNone(window._source)
+
+    def test_leaving_the_list(self):
+        window = self.choosing()
+        self.press(window, "backButton")
+        self.assert_dropped()
+
+    def test_listing_fails(self):
+        for error, shown in (
+            (RemoteError("gone"), "Gone"),
+            (ReadingEndedError(), "The sign-in for this import has ended"),
+        ):
+            with self.subTest(error=error):
+                self.replace(app_module, "can_renew", Mock(return_value=True))
+                window = self.asked()
+                with patch.object(
+                    CloudSource, "listing", side_effect=error
+                ):
+                    self.sign_in(window)
+                    self.wait_page(window, FilesPage)
+                self.assertIn(shown, self.text(window, "errorBannerText"))
+                self.assert_dropped()
+
+    def test_access_of_the_vault_has_ended_before_the_sign_in(self):
+        self.replace(app_module, "Renewal", PretendSignIn)
+        self.replace(app_module, "can_renew", Mock(return_value=True))
+        window = self.asked()
+        self.sign_in(window, AccessEndedError("mine"))
+        self.wait(lambda: window.task is None)
+        self.assertEqual(window.page.title.text(), "Sign in again")
+        self.sign_in(window)
+        self.wait(
+            lambda: window.task is None
+            and window.page.title.text() == "Import from Google Drive"
+        )
+        self.sign_in(window)
+        self.wait_page(window, ImportPage)
+
+    def test_reading_ends_while_importing(self):
+        self.replace(app_module, "can_renew", Mock(return_value=True))
+        self.refuse({"top": ReadingEndedError()})
+        window = self.choosing()
+        self.press(window, "startButton")
+        title, _text, problem = self.result(window)
+        self.assertEqual(title, "Import stopped")
+        self.assertIn("for this import has ended", problem)
+        self.assert_dropped()
+
+    def test_access_of_the_vault_ends_while_importing(self):
+        self.replace(app_module, "Renewal", PretendSignIn)
+        self.replace(app_module, "can_renew", Mock(return_value=True))
+        errors = {"top": AccessEndedError("mine")}
+        self.refuse(errors)
+        window = self.choosing()
+        form = window.page
+        self.press(window, "startButton")
+        self.wait_page(window, ConnectPage)
+        self.assertIsNotNone(window._source)
+        errors.clear()
+        self.sign_in(window)
+        self.assertIs(self.wait_page(window, ImportPage), form)
+        self.press(window, "startButton")
+        self.assertEqual(self.result(window)[0], "Import finished")
+        self.assertEqual(len(self.used), 3)
+        self.assertEqual(len(set(self.used)), 1)
+        self.assert_dropped()
+
+    def test_lock_forgets_the_access(self):
+        window = self.choosing()
+        window._last_use -= 9 * 3600
+        self.assertTrue(window._lock_if_unused())
+        self.assert_dropped()
+
+    def test_window_ends_with_the_list(self):
+        window = self.choosing()
+        window.close()
+        self.assert_dropped()
+
+    def test_lock_as_the_sign_in_ends(self):
+        for saving in (False, True):
+            with self.subTest(saving=saving):
+                window = self.asked()
+                self.press(window, "renewButton")
+                sign_in = PretendSignIn.latest
+                if saving:
+                    # Too late to cancel: the access comes all the same.
+                    sign_in.saving = True
+                    self.assertTrue(sign_in.saved.wait(5))
+                window._last_use -= 9 * 3600
+                self.assertTrue(window._lock_if_unused())
+                sign_in.end.set()
+                self.wait_page(window, UnlockPage)
+                self.assertIsNone(sign_in.access)
+                self.assertIsNone(window._source)
+                if saving:
+                    self.assert_dropped()
+
+
+class ImportFromGoogle(WindowTestCase):
+    """A vault in Google Drive, with the real sign-in, rclone and vault.
+
+    Google is pretended, and the browser is played by ``play_browser``.
+    """
+
+    ACCOUNT = {
+        "type": "drive",
+        "client_id": CLIENT_ID,
+        "client_secret": CLIENT_SECRET,
+        "scope": "drive.file",
+        "token": (
+            f'{{"access_token":"{TOKEN}","token_type":"Bearer",'
+            f'"refresh_token":"{REFRESH}",'
+            '"expiry":"2999-01-01T00:00:00Z"}'
+        ),
+    }
+
+    def setUp(self):
+        super().setUp()
+        self.google = FakeGoogle()
+        self.addCleanup(self.google.close)
+        env = patch.dict(os.environ, self.google.env)
+        env.start()
+        self.addCleanup(env.stop)
+        for name in list(os.environ):
+            # ``env.stop`` brings these back.
+            if name.endswith("_proxy") or (
+                name.startswith("RCLONE_") and name != "RCLONE_CONFIG"
+            ):
+                del os.environ[name]
+        (self.root / "run").mkdir(mode=0o700)
+        lines = [f"{key} = {value}" for key, value in self.ACCOUNT.items()]
+        (self.root / "rclone.conf").write_text(
+            "\n".join(["[mine]", *lines, ""])
+        )
+        create_vault(
+            self.vault_dir, "mine:noxkeep", self.passphrase,
+            params=FAST_PARAMS,
+        )
+        # Whether the user says no in the browser, for each sign-in.
+        self.refusals = []
+
+        def open_url(url):
+            refuse = self.refusals.pop(0) if self.refusals else False
+            play_browser(url.toString(), refuse=refuse)
+            return True
+
+        browser = patch.object(
+            app_module.QDesktopServices, "openUrl", open_url
+        )
+        browser.start()
+        self.addCleanup(browser.stop)
+
+    def tearDown(self):
+        paths = [path for _method, path, _access in self.google.log]
+        self.assertNotIn("/revoke", paths)
+        self.assertNotIn("UNEXPECTED", " ".join(self.google.requests))
+        self.assertEqual(
+            {m for m, _path, access in self.google.log if access == READONLY}
+            - {"GET"},
+            set(),
+        )
+        self.assertEqual(list((self.root / "run").glob("noxkeep-*")), [])
+        settings = configparser.ConfigParser(interpolation=None)
+        settings.read(self.root / "rclone.conf")
+        self.assertEqual(settings.sections(), ["mine"])
+        for key, value in self.ACCOUNT.items():
+            self.assertEqual(settings["mine"][key], value, key)
+        super().tearDown()
+
+    def asked(self, window):
+        """Choose the import; wait for the page of its sign-in."""
+        self.press(window, "importEntry")
+        page = self.wait_page(window, ConnectPage)
+        self.assertEqual(page.title.text(), "Import from Google Drive")
+        return window
+
+    def choosing(self, window):
+        """Sign in and wait for the list."""
+        self.asked(window)
+        self.press(window, "renewButton")
+        self.wait_page(window, ImportPage)
+        return window
+
+    def refused(self, window, text):
+        """Sign in and expect ``text`` on the sign-in page."""
+        self.press(window, "renewButton")
+        self.wait(lambda: window.task is None)
+        self.assertIsInstance(window.page, ConnectPage)
+        self.assertEqual(window.page.views.currentIndex(), 5)
+        self.assertIn(text, window.page.error_banner.text())
+        self.assertIsNone(window._source)
+
+    def leave_result(self, window):
+        """Leave the result page; return the paths in the vault."""
+        self.press(window, "doneButton")
+        self.wait(lambda: window.task is None)
+        self.assertIsInstance(window.page, FilesPage)
+        return sorted(entry.path for entry in window.entries)
+
+    def upload_works(self, window):
+        """Upload a file with the access of the vault."""
+        source = self.write_file(self.root / "later.txt", b"later")
+        self.start_upload(window, source)
+        self.wait_page(window, ResultPage)
+        self.assertEqual(
+            self.text(window, "titleLabel"), "Upload finished"
+        )
+        self.assertIn("later.txt", self.leave_result(window))
+
+    def test_the_whole_way(self):
+        google = self.google
+        google.put("notes.txt", b"notes")
+        google.put("skip.txt", b"not this one")
+        google.put_document("document", "Letter", b"a letter")
+        google.put_document("form", "Survey")
+        google.put("report.pdf", b"first")
+        google.put("report.pdf", b"second")
+        for name in ("one", "two"):
+            google.put(name, name.encode(), google.put_folder("things"))
+        window = self.choosing(self.unlocked())
+        page = window.page
+        self.assertEqual(
+            page.unsupportedBanner.text(),
+            "No Office format, so left out: Survey",
+        )
+        model = page.cloudView.model()
+        rows = {
+            model.index(row, 0).data(): model.index(row, 0)
+            for row in range(model.rowCount())
+        }
+        self.assertEqual(sorted(rows), [
+            "Letter.docx", "notes.txt", "report (2).pdf", "report.pdf",
+            "skip.txt", "things",
+        ])
+        model.setData(
+            rows["skip.txt"], Qt.CheckState.Unchecked,
+            Qt.ItemDataRole.CheckStateRole,
+        )
+        source = weakref.ref(window._source)
+        access = weakref.ref(window._source._access)
+        del page, model, rows
+        self.press(window, "startButton")
+        self.wait_page(window, ResultPage)
+        self.assertEqual(
+            self.text(window, "titleLabel"), "Import finished"
+        )
+        self.assertIn(
+            "6 imported, 0 already there, 0 not imported",
+            self.text(window, "summaryLabel"),
+        )
+        self.assertIsNone(window._source)
+        APP.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        gc.collect()
+        self.assertEqual((source(), access()), (None, None))
+        contents = {
+            "Letter.docx": b"a letter", "notes.txt": b"notes",
+            "report.pdf": b"first", "report (2).pdf": b"second",
+            "things/one": b"one", "things/two": b"two",
+        }
+        self.assertEqual(self.leave_result(window), sorted(contents))
+        window.vault.restore(self.root / "out")
+        for path, content in contents.items():
+            self.assertEqual(
+                (self.root / "out" / path).read_bytes(), content, path
+            )
+        self.upload_works(window)
+
+    def test_refused_in_the_browser(self):
+        self.google.put("notes.txt", b"notes")
+        window = self.asked(self.unlocked())
+        self.refusals.append(True)
+        self.refused(window, "refused in the browser")
+        self.press(window, "renewButton")
+        self.wait_page(window, ImportPage)
+        self.assertEqual(window.page.cloudView.model().rowCount(), 1)
+
+    def test_account_without_the_vault(self):
+        self.google.put("notes.txt", b"notes")
+        window = self.asked(self.unlocked())
+        self.google.foreign = True
+        self.refused(window, "not in this account")
+        self.press(window, "renewBackButton")
+        self.assertIsInstance(window.page, FilesPage)
+
+    def test_the_access_is_erased_after_a_failed_fetch(self):
+        gone = self.google.put("a", b"a")
+        self.google.put("b", b"b")
+        gc.disable()
+        self.addCleanup(gc.enable)
+        window = self.choosing(self.unlocked())
+        settings = window._source._access.settings
+        self.assertIn("token", settings)
+        del self.google.others[gone]
+        self.press(window, "startButton")
+        self.wait_page(window, ResultPage)
+        self.assertIn(
+            "1 imported, 0 already there, 1 not imported",
+            self.text(window, "summaryLabel"),
+        )
+        # Whatever still points to it.
+        self.assertEqual(settings, {})
+
+    def test_reading_access_taken_back_during_the_import(self):
+        for name in ("a", "b", "c"):
+            self.google.put(name, name.encode())
+        # One file in each part, so that one is saved before the end.
+        for name, value in (("_FILES_AT_ONCE", 1), ("_PART_SECONDS", 0)):
+            patcher = patch.object(vault_module, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        window = self.choosing(self.unlocked())
+
+        def take_back(number):
+            if number in self.google.others:
+                self.google.ended = {READONLY}
+
+        self.google.before_content = take_back
+        self.press(window, "startButton")
+        page = self.wait_page(window, ResultPage)
+        self.assertEqual(self.text(window, "titleLabel"), "Import stopped")
+        self.assertIn(
+            "The sign-in for this import has ended",
+            page.problemBanner.text(),
+        )
+        self.assertIn(
+            "1 imported, 0 already there, 2 not imported",
+            self.text(window, "summaryLabel"),
+        )
+        self.assertIsNone(window._source)
+        self.assertEqual(self.leave_result(window), ["a"])
+        self.google.ended = set()
+        self.google.before_content = lambda number: None
+        self.asked(window)
+        self.press(window, "renewBackButton")
+        self.upload_works(window)
 
 
 class Summary(unittest.TestCase):

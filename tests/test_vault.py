@@ -1001,11 +1001,11 @@ class FailureAndLockTestCase(VaultTestCase):
         original_upload = Remote.upload
         calls = {"count": 0}
 
-        def flaky_upload(self, local, name):
+        def flaky_upload(self, local, name, **options):
             calls["count"] += 1
             if calls["count"] == 2:
                 raise RemoteError("simulated failure on second object")
-            return original_upload(self, local, name)
+            return original_upload(self, local, name, **options)
 
         folder = self.make_tree(
             self.root / "sources" / "pair",
@@ -1031,8 +1031,8 @@ class FailureAndLockTestCase(VaultTestCase):
         original_download = Remote.download
         state = {"index_uploaded": False}
 
-        def upload_wrapper(self, local, name):
-            result = original_upload(self, local, name)
+        def upload_wrapper(self, local, name, **options):
+            result = original_upload(self, local, name, **options)
             if name.startswith("index/"):
                 state["index_uploaded"] = True
                 raise RemoteError("simulated failure after index sent")

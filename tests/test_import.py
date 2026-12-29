@@ -5,7 +5,7 @@ import threading
 import time
 import unittest
 from collections import Counter, namedtuple
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from unittest.mock import patch
 
 import noxkeep.index as index_module
@@ -38,6 +38,7 @@ class File:
     path: str
     size: int
     mtime_ns: int = MTIME
+    converted: bool = False
 
 
 class Source:
@@ -48,6 +49,7 @@ class Source:
         self.errors = {}
         self.fetched = []
         self.before = lambda path: None
+        self.runs = True
 
     def files(self):
         """Return the files as a listing has them."""
@@ -432,6 +434,21 @@ class ImportTestCase(VaultTestCase):
         self.assertEqual(len(source.fetched), 2)
         self.assertEqual(self.stored(), [])
 
+    def test_the_rclone_of_the_source_is_gone(self):
+        """It can be another one than that of the vault, which answers."""
+        self.one_at_a_time()
+        source = self.number(3)
+        source.errors["d/01"] = RemoteError("no answer")
+
+        def end(path):
+            source.runs = path != "d/01"
+
+        source.before = end
+        with self.assertRaises(RemoteError):
+            self.run_import(source)
+        self.assertEqual(len(source.fetched), 2)
+        self.assertEqual(self.stored(), [])
+
     def test_too_little_disk_space(self):
         # The encrypted copy of this size is much bigger than the file.
         size = 2**22 + 1
@@ -712,6 +729,28 @@ class ImportTestCase(VaultTestCase):
                         self.assertFalse(
                             alone.intersection(f.path[-1] for f in group)
                         )
+
+    def test_converted_files_do_not_wait_for_each_other(self):
+        together = threading.Barrier(8, timeout=10)
+        source = self.number(8)
+        source.before = lambda path: together.wait()
+        files = [
+            replace(file, size=-1, converted=True) for file in source.files()
+        ]
+        self.assertEqual(
+            len(self.run_import(source, files=files).done), 8
+        )
+        other = File("x", -1)
+        big = File("y", 1000 * 1024**2)
+        for file, under_way, waits in (
+            (files[0], files[1:], False),
+            (files[0], [big], True),
+            (files[0], [other], True),
+            (other, [files[0]], True),
+        ):
+            self.assertIs(
+                vault_module._must_wait(file, under_way, self.root), waits
+            )
 
     def test_the_space_is_counted_for_all(self):
         size = 1_000_000

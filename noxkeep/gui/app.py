@@ -38,6 +38,8 @@ from noxkeep.gui import theme
 from noxkeep.accounts import (
     GOOGLE,
     ONEDRIVE,
+    ImportSignIn,
+    ReadAccess,
     Renewal,
     SignIn,
     can_renew,
@@ -48,6 +50,8 @@ from noxkeep.control import Control
 from noxkeep.errors import (
     AccessEndedError,
     CancelledError,
+    ReadingEndedError,
+    SignInNeededError,
     UnsafePathError,
     VaultError,
 )
@@ -230,6 +234,16 @@ def _look_at_access(
     return run
 
 
+def _read_access(sign_in: ImportSignIn, control: Control) -> ReadAccess:
+    """Sign in for an import; hand the access over and keep none.
+
+    The result of a task is forgotten in every way that it can end.
+    """
+    sign_in.run(control)
+    access, sign_in.access = sign_in.access, None
+    return access
+
+
 def _names_in(listing: Listing, folder: str) -> set[str]:
     """Return the names of what is directly in ``folder``, "" is the top."""
     start = f"{folder}/" if folder else ""
@@ -299,6 +313,8 @@ class MainWindow(QMainWindow):
         self._targets: Task | None = None
         self._cloud: Task | None = None
         self._sign_in: SignIn | None = None
+        # The cloud of the running import. It can hold an access of its own.
+        self._source: CloudSource | None = None
         # Whether to lock as soon as the sign-in has ended.
         self._lock_next = False
         # Problems that were only shown in the window.
@@ -469,6 +485,8 @@ class MainWindow(QMainWindow):
         account = target.partition(":")[0]
         if (
             not isinstance(error, AccessEndedError)
+            # The access for an import is not the one of the vault.
+            or isinstance(error, ReadingEndedError)
             or not error.renewable
             # The place can also be a kind of filter over another account.
             or error.account not in (None, account)
@@ -890,9 +908,17 @@ class MainWindow(QMainWindow):
             self.task.control.skip_clean_up()
 
     def connect_account(
-        self, sign_in: SignIn, connected: Callable[[str], None]
+        self,
+        sign_in: SignIn,
+        connected: Callable[[Any], None],
+        work: Callable[[Control], Any] | None = None,
+        failed: Callable[[BaseException], bool] | None = None,
     ) -> None:
-        """Sign in in the browser; then call ``connected`` with the name."""
+        """Sign in in the browser; then call ``connected``.
+
+        It gets what ``work`` returns, by default the name of the account.
+        ``failed`` returns whether it has dealt with an error itself.
+        """
         if self.task is not None:
             return
         page = self.page
@@ -903,12 +929,13 @@ class MainWindow(QMainWindow):
             if isinstance(task.error, CancelledError):
                 page.show_choice()
             elif task.error is not None:
-                page.show_error(describe_error(task.error))
+                if failed is None or not failed(task.error):
+                    page.show_error(describe_error(task.error))
             else:
                 connected(task.result)
 
         outcome = self._outcome
-        self._start("", sign_in.run, done)
+        self._start("", work or sign_in.run, done)
         # The user must still hear of it if the window locks now.
         self._outcome = outcome
 
@@ -1166,7 +1193,11 @@ class MainWindow(QMainWindow):
         if not self._is_known():
             return
         self._files.show_error("")
-        source = CloudSource(self.vault.remote.target)
+        self._list_cloud(CloudSource(self.vault.remote.target))
+
+    def _list_cloud(self, source: CloudSource) -> None:
+        """List ``source``, and keep it for the import."""
+        self._source = source
 
         def work(control: Control) -> CloudListing:
             control.begin()
@@ -1183,6 +1214,10 @@ class MainWindow(QMainWindow):
         def done(task: Task) -> None:
             error = task.error
             if error is not None:
+                self._drop_source()
+                if isinstance(error, SignInNeededError):
+                    self._offer_import_sign_in()
+                    return
                 self.show_files()
                 if isinstance(error, CancelledError) and not error.__cause__:
                     return
@@ -1197,8 +1232,37 @@ class MainWindow(QMainWindow):
 
         self._start("Reading your cloud", work, done)
 
+    def _offer_import_sign_in(self) -> None:
+        """Show how to sign in once more, to read the other files."""
+        target = self.vault.remote.target
+
+        def sign_in_wanted() -> None:
+            sign_in = ImportSignIn(target)
+            self.connect_account(
+                sign_in,
+                lambda access: self._list_cloud(CloudSource(target, access)),
+                functools.partial(_read_access, sign_in),
+                # The access of the vault is needed too, and can have ended.
+                lambda error: self._offer_renewal(
+                    error, self.show_import, self.show_files
+                ),
+            )
+
+        page = ConnectPage()
+        page.back_wanted.connect(self.show_files)
+        page.renew_wanted.connect(sign_in_wanted)
+        page.show_import_sign_in()
+        self._show_connect_page(page)
+
+    def _drop_source(self) -> None:
+        """Forget the source of an import, and its access at once."""
+        if self._source is not None:
+            self._source.forget()
+            self._source = None
+
     def _leave_import(self) -> None:
         """Show the files; read them again if an import has changed them."""
+        self._drop_source()
         if self.entries is None:
             self.refresh()
         else:
@@ -1209,7 +1273,7 @@ class MainWindow(QMainWindow):
     ) -> None:
         """Bring files and empty folders of the cloud into the vault."""
         vault = self.vault
-        source = CloudSource(vault.remote.target)
+        source = self._source
 
         def work(control: Control) -> Report:
             # ``import_all`` begins ``control`` itself, but a cancel must
@@ -1262,6 +1326,7 @@ class MainWindow(QMainWindow):
         form = self._form
 
         def finished() -> None:
+            self._drop_source()
             self._show_result(title, text, problem, details, True)
 
         def go_on() -> None:
@@ -1690,6 +1755,7 @@ class MainWindow(QMainWindow):
         self.entries = None
         self.folders = []
         self._warnings = []
+        self._drop_source()
 
     def _end(self) -> None:
         """Close the window and end the program."""

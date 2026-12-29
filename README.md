@@ -54,7 +54,7 @@ Do you have a vault already? Do steps 1 to 3, then [open it with the recovery co
 | PySide6 | Draws the window. | Step 1 |
 | cryptography | Does the encryption. | Step 2 |
 | A Google Drive or OneDrive account | Keeps the encrypted files. | You need to have one already. [Other clouds](docs/usage.md#other-clouds) |
-| Free disk space | Noxkeep makes an encrypted copy of each file before it sends it, one at a time. | At least the size of your largest file. |
+| Free disk space | Noxkeep makes an encrypted copy of each file before it sends it. The window handles up to 8 files at once, fewer if space is short. | At least the size of your largest file. |
 | Paper and a pen | For your recovery code. | |
 
 ### Who does what
@@ -154,7 +154,7 @@ On the website of your cloud, you see a folder `noxkeep` with two folders in it,
 
 - **Upload:** drag files or folders into the window. To put them into a folder of the vault, drop them on it. Close databases and virtual machines first.
 - **Automatic uploads:** choose **Automatic uploads…** in the menu and add folders. New and changed files are uploaded after you unlock the vault and then every hour. Closing the window does not stop this: Noxkeep stays next to the clock until you choose **Quit Noxkeep** there. [Details](docs/usage.md#automatic-uploads)
-- **Import from the cloud:** choose **Import from the cloud…** in the menu to bring in files that are already in your cloud. The originals stay there. Not for Google Drive yet. [Details](docs/usage.md#import-from-the-cloud)
+- **Import from the cloud:** choose **Import from the cloud…** in the menu to bring in files that are already in your cloud. The originals stay there. With Google Drive you sign in once more for each import. [Details](docs/usage.md#import-from-the-cloud)
 - **Restore:** select files or folders and press **Restore…**, or choose **Restore all…** in the menu.
 - **New folder:** right-click in the list, or choose **New folder…** in the menu.
 - **Delete:** select files or folders and press **Delete…** The files on your computer stay.

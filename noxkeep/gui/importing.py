@@ -323,14 +323,25 @@ class _AllBox(NeonCheck):
         )
 
 
-def _unreadable_text(folders: list[str]) -> str:
-    """Return a short line about folders that stay outside, or ""."""
-    if not folders:
-        return ""
-    names = ", ".join(escape_text(folder) for folder in folders[:3])
-    if len(folders) > 3:
-        names += f" and {len(folders) - 3:,} more"
-    return f"Locked by your cloud, so left out: {names}"
+# The tool tip must fit on a screen.
+_MOST_NAMES = 50
+
+
+def _show_left_out(banner: Banner, reason: str, paths: list[str]) -> None:
+    """Show a short line about what stays outside, if anything.
+
+    More names are in the tool tip.
+    """
+    if not paths:
+        return
+    names = ", ".join(escape_text(path) for path in paths[:3])
+    if len(paths) > 3:
+        names += f" and {len(paths) - 3:,} more"
+    banner.show_text(f"{reason}, so left out: {names}")
+    lines = paths[:_MOST_NAMES]
+    if len(paths) > _MOST_NAMES:
+        lines = [*lines, f"and {len(paths) - _MOST_NAMES:,} more"]
+    banner.setToolTip(tool_tip(*lines))
 
 
 class ImportPage(QWidget):
@@ -376,7 +387,8 @@ class ImportPage(QWidget):
         layout.addWidget(self.cloudView, 1)
         self.emptyLabel = plain_label(
             "There is nothing to import."
-            if listing.unreadable else "There are no files in your cloud.",
+            if listing.unreadable or listing.unsupported
+            else "There are no files in your cloud.",
             "emptyLabel",
         )
         self.emptyLabel.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -384,8 +396,15 @@ class ImportPage(QWidget):
         self.amountLabel = plain_label("", "amountLabel")
         layout.addWidget(self.amountLabel)
         self.unreadableBanner = Banner("info", "unreadableBanner")
-        self.unreadableBanner.show_text(_unreadable_text(listing.unreadable))
+        _show_left_out(
+            self.unreadableBanner, "Locked by your cloud", listing.unreadable
+        )
         layout.addWidget(self.unreadableBanner)
+        self.unsupportedBanner = Banner("info", "unsupportedBanner")
+        _show_left_out(
+            self.unsupportedBanner, "No Office format", listing.unsupported
+        )
+        layout.addWidget(self.unsupportedBanner)
         self.warningBanner = Banner("warning", "warningBanner")
         layout.addWidget(self.warningBanner)
         self.keepLabel = plain_label(

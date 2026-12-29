@@ -13,6 +13,7 @@ import threading
 import urllib.error
 import urllib.parse
 import urllib.request
+from email.message import Message
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -24,6 +25,9 @@ from cryptography.x509.oid import NameOID
 HOSTS = ("login.microsoftonline.com", "graph.microsoft.com")
 TOKEN = "made-up-access-token"
 REFRESH = "made-up-refresh-token"
+CODE = "made-up-code"
+# For an access to Google Drive that sees everything but only reads.
+READ_CODE = "made-up-reading-code"
 # A small vault in the cloud: the id, name and folder of each entry.
 VAULT = [
     ("f1", "noxkeep", "root"),
@@ -118,19 +122,37 @@ class FakeMicrosoft:
 
             def do_POST(self) -> None:
                 """Exchange the code for a token."""
-                size = int(self.headers.get("Content-Length", 0))
-                self._answer(self.rfile.read(size))
+                if self.headers.get("Transfer-Encoding") != "chunked":
+                    size = int(self.headers.get("Content-Length", 0))
+                    self._answer(self.rfile.read(size))
+                    return
+                body = b""
+                while size := int(self.rfile.readline(), 16):
+                    body += self.rfile.read(size)
+                    self.rfile.readline()
+                self.rfile.readline()
+                self._answer(body)
+
+            do_PATCH = do_PUT = do_DELETE = do_POST
 
             def _answer(self, body: bytes) -> None:
-                status, data = fake.answer(self.path, body)
+                status, data, *more = fake.respond(
+                    self.command, self.path, self.headers, body
+                )
                 text = data
                 if not isinstance(data, bytes):
                     text = json.dumps(data).encode()
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(text)))
+                for name, value in more:
+                    self.send_header(name, value)
                 self.end_headers()
-                self.wfile.write(text)
+                try:
+                    self.wfile.write(text)
+                except OSError:
+                    # rclone was stopped in the middle.
+                    self.close_connection = True
 
             def log_message(self, *_args) -> None:
                 """Stay quiet."""
@@ -157,6 +179,12 @@ class FakeMicrosoft:
         self._server.server_close()
         self._thread.join()
         self._temp.cleanup()
+
+    def respond(
+        self, _method: str, path: str, _headers: Message, body: bytes
+    ) -> tuple[int, dict | bytes]:
+        """Return the status and the data for one request."""
+        return self.answer(path, body)
 
     def answer(self, path: str, body: bytes) -> tuple[int, dict | bytes]:
         """Return the status and the data for one request."""
@@ -269,7 +297,9 @@ def play_browser(
         answer["error"] = "access_denied"
         answer["error_description"] = "<b>The user said no</b>"
     else:
-        answer["code"] = "made-up-code"
+        # Google gives an access for what the address asks for.
+        reads = "drive.readonly" in query["scope"][0]
+        answer["code"] = READ_CODE if reads else CODE
     # The sign-in page sends the browser back to rclone.
     back = "http://127.0.0.1:53682/?" + urllib.parse.urlencode(answer)
     try:

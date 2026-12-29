@@ -11,16 +11,22 @@ import shutil
 import tempfile
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
 
 from noxkeep import accounts
 from noxkeep._files import _NO_SPACE, _SPARE_BYTES
-from noxkeep._rclone import _running
+from noxkeep._rclone import _SEND_OPTIONS, _running
 from noxkeep.control import Control
-from noxkeep.errors import AccessEndedError, CancelledError, RemoteError
+from noxkeep.errors import (
+    AccessEndedError,
+    CancelledError,
+    ReadingEndedError,
+    RemoteError,
+    SignInNeededError,
+)
 from noxkeep.remote import _REFUSED_RE, _RECONNECT_RE, _is_int, _shorten
 
 # rclone allows no "-" or space at the start and no space at the end.
@@ -35,6 +41,27 @@ _PATTERN_CHARS = "*?[]{}\\"
 # like any folder, but no program can look into it. Its name depends on the
 # language of the account.
 _LOCKED = "invalidRequest: invalidResourceId: ObjectHandle is Invalid"
+# The name of the account with an access of its own, for its rclone only.
+_READING_ACCOUNT = "noxkeep-import"
+# The formats in which rclone fetches the documents of Google.
+_GOOGLE_TYPE = "application/vnd.google-apps."
+_OFFICE = {
+    "document": ".docx",
+    "spreadsheet": ".xlsx",
+    "presentation": ".pptx",
+    "drawing": ".svg",
+}
+# Google refuses the access itself, or a new one for it. What rclone says
+# about a list or a file by its ID has no names that could look like this.
+_READING_ENDED_RE = re.compile(
+    r'"rclone config reconnect |\bauthError\b'
+    r"|googleapi: (?:Error|got HTTP response code) 401\b"
+)
+# How rclone begins its error for a file by its ID; both are quoted by Go.
+_COPY_ID_RE = re.compile(
+    r'command "copyid" failed: failed copyid'
+    r' "(?:[^"\\]|\\.)*" to "(?:[^"\\]|\\.)*": '
+)
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
@@ -45,6 +72,8 @@ class CloudFile:
     path: str  # with "/", relative to the top of the account
     size: int  # -1 if the cloud does not tell
     mtime_ns: int  # 0 if the cloud does not tell
+    id: str = ""  # how to fetch it, if not by its path
+    converted: bool = False  # Google makes an Office file of it
 
 
 @dataclass(frozen=True)
@@ -56,6 +85,8 @@ class CloudListing:
     free: int | None  # free bytes in the account, None if unknown
     # Folders that the cloud shows but does not open; not in ``folders``.
     unreadable: list[str] = field(default_factory=list)
+    # Files that have no Office format, sorted; not in ``files``.
+    unsupported: list[str] = field(default_factory=list)
 
 
 def can_import(target: str) -> bool:
@@ -77,15 +108,23 @@ def can_import(target: str) -> bool:
 class CloudSource:
     """The files in the account of a vault, through one running rclone."""
 
-    def __init__(self, target: str) -> None:
-        """Prepare a source for the vault at ``target``, "name:path"."""
+    def __init__(
+        self, target: str, access: accounts.ReadAccess | None = None
+    ) -> None:
+        """Prepare a source for the vault at ``target``, "name:path".
+
+        ``access`` is used instead of the access of the vault.
+        """
         if not can_import(target):
             raise ValueError("invalid import target")
         self._account, _sep, vault = target.partition(":")
+        if access is not None:
+            self._account = _READING_ACCOUNT
         # "/a//b/" and "a/b" are the same folder.
         self._vault = "/".join(
             part for part in vault.split("/") if part not in ("", ".")
         )
+        self._access = access
         self._rclone: accounts._Rclone | None = None
         self._control: Control | None = None
 
@@ -93,23 +132,48 @@ class CloudSource:
     def open(self, control: Control) -> Iterator["CloudSource"]:
         """Open the source and check the account; yield ``self``."""
         with _running(
-            control, (f"--checkers={_FOLDERS_AT_ONCE}",)
+            control,
+            # The vault uses this rclone too.
+            (f"--checkers={_FOLDERS_AT_ONCE}", *_SEND_OPTIONS),
+            own_settings=self._access is not None,
         ) as rclone:
             self._rclone = rclone
             self._control = control
             try:
-                self._check_account(rclone)
+                if self._access is None:
+                    self._check_account(rclone)
+                else:
+                    self._add_account(rclone, self._access)
                 yield self
             finally:
                 self._rclone = None
 
+    def forget(self) -> None:
+        """Erase the access at once, whatever still points to this source.
+
+        What was opened before goes on; it cannot be opened again.
+        """
+        if self._access is not None:
+            self._access.settings.clear()
+
     @property
-    def rclone(self) -> accounts._Rclone:
-        """The running rclone, while the source is open."""
-        return self._require_open()
+    def rclone(self) -> accounts._Rclone | None:
+        """The running rclone, while the source is open.
+
+        None if it does not know the account of the vault.
+        """
+        rclone = self._require_open()
+        return rclone if self._access is None else None
+
+    @property
+    def runs(self) -> bool:
+        """Whether the rclone that reads has not ended."""
+        return self._require_open().runs
 
     def listing(self) -> CloudListing:
         """Return the files and folders in the account, less the vault."""
+        if self._access is not None:
+            return self._google_listing()
         files: list[CloudFile] = []
         folders: list[str] = []
         unreadable = self._locked_at_the_top()
@@ -146,6 +210,76 @@ class CloudSource:
             folders=sorted(set(folders) - closed),
             free=self._free(),
             unreadable=sorted(closed),
+        )
+
+    def _google_listing(self) -> CloudListing:
+        """Return the listing of Google Drive, with an access of its own.
+
+        The user can have made folders with the same path as the vault. In
+        one list their content cannot be told from that of the vault, so
+        each of them has a list of its own.
+        """
+        files, places, unsupported = self._list_google()
+        twins = []
+        if self._vault:
+            twins = sorted(
+                {
+                    number for path, number in places
+                    if path == self._vault and number != self._access.vault
+                }
+            )
+            places.discard((self._vault, self._access.vault))
+        folders = {path for path, _number in places}
+
+        def stays(path: str, is_dir: bool = False) -> bool:
+            """Return whether ``path`` is not in the vault."""
+            if self._vault:
+                return not path.startswith(f"{self._vault}/")
+            return not _excluded(path, is_dir, "")
+
+        files = {file for file in files if stays(file.path)}
+        folders = {path for path in folders if stays(path, True)}
+        unsupported = [path for path in unsupported if stays(path)]
+        for number in twins:
+            more = self._list_google(number)
+            files |= more[0]
+            folders.update(path for path, _number in more[1])
+            unsupported += more[2]
+        return CloudListing(
+            files=_with_own_names(files, folders),
+            folders=sorted(folders),
+            free=self._free(),
+            unsupported=sorted(unsupported),
+        )
+
+    def _list_google(
+        self, twin: str | None = None
+    ) -> tuple[set[CloudFile], set[tuple[str, str]], list[str]]:
+        """Return what ``_parse_google`` finds in the whole account.
+
+        Or only in the folder with the ID ``twin`` and the path of the
+        vault. With a filter, rclone would go by the paths and miss some of
+        those that are the same.
+        """
+        # Else documents without an Office format are missing.
+        place = f"{self._account},show_all_gdocs=true"
+        try:
+            answer = self._require_open().call(
+                "operations/list",
+                {
+                    "fs": (
+                        accounts.by_id(place, twin) if twin is not None
+                        else f"{place}:"
+                    ),
+                    "remote": "",
+                    "opt": {"recurse": True},
+                },
+                _LIST_SECONDS,
+            )
+        except accounts._RefusedError as exc:
+            raise _reading_failure(str(exc)) from None
+        return _parse_google(
+            answer, "" if twin is None else f"{self._vault}/"
         )
 
     def _locked_at_the_top(self) -> list[str]:
@@ -219,6 +353,8 @@ class CloudSource:
 
         A problem is no news: the fetch has it too.
         """
+        if self._access is not None:
+            return
         with contextlib.suppress(
             accounts._RefusedError, RemoteError, CancelledError
         ):
@@ -256,16 +392,59 @@ class CloudSource:
             prefix="fetch-", dir=local.parent, ignore_cleanup_errors=True
         ) as temp:
             try:
-                rclone.copy_file(
-                    (f"{self._account}:", file.path),
-                    (temp, "file"),
-                    {},
-                    meanwhile,
-                    on_bytes,
-                )
+                if self._access is None:
+                    rclone.copy_file(
+                        (f"{self._account}:", file.path),
+                        (temp, "file"),
+                        {},
+                        meanwhile,
+                        on_bytes,
+                    )
+                else:
+                    rclone.copy_id(
+                        (f"{self._account}:", file.id),
+                        f"{temp}/file",
+                        meanwhile,
+                        on_bytes,
+                    )
             except accounts._RefusedError as exc:
-                raise _failure(str(exc), file.path) from None
+                text = str(exc)
+                if self._access is None:
+                    raise _failure(text, file.path) from None
+                text = _COPY_ID_RE.sub("", text, count=1)
+                for private in (temp, file.id):
+                    text = text.replace(private, "…")
+                raise _reading_failure(text) from None
             os.replace(Path(temp) / "file", local)
+
+    @staticmethod
+    def _add_account(
+        rclone: accounts._Rclone, access: accounts.ReadAccess
+    ) -> None:
+        """Give ``access`` to an rclone with settings of its own."""
+        if not access.settings:
+            raise ReadingEndedError()
+        # A shortcut can lead to the files of others, or show the same file
+        # twice.
+        settings = {**access.settings, "skip_shortcuts": "true"}
+        try:
+            rclone.call(
+                "config/create",
+                {
+                    "name": _READING_ACCOUNT,
+                    "type": accounts.GOOGLE.kind,
+                    "parameters": settings,
+                    "opt": {"nonInteractive": True},
+                },
+            )
+        except accounts._RefusedError:
+            # The text could repeat the settings.
+            raise RemoteError(
+                "rclone did not take the sign-in for this import"
+            ) from None
+        finally:
+            # The traceback of an error would keep them.
+            settings.clear()
 
     def _check_account(self, rclone: accounts._Rclone) -> None:
         """Raise unless the account is known and not Google Drive."""
@@ -279,8 +458,8 @@ class CloudSource:
         if not isinstance(kind, str) or not kind:
             raise RemoteError("rclone does not know this account")
         if kind == "drive":
-            raise RemoteError(
-                "importing from Google Drive is not possible yet"
+            raise SignInNeededError(
+                "importing from Google Drive needs a sign-in"
             )
 
     def _free(self) -> int | None:
@@ -311,16 +490,15 @@ def _escape(path: str) -> str:
     )
 
 
-def _parse_listing(
-    answer: Any, vault: str
-) -> tuple[list[CloudFile], list[str]]:
-    """Return the files and folders in an answer of ``operations/list``."""
+def _entries(answer: Any) -> Iterator[tuple[dict[str, Any], str, bool, int]]:
+    """Yield each entry in an answer of ``operations/list``.
+
+    With it come its path, whether it is a folder, and its size.
+    """
     if not isinstance(answer, dict) or not isinstance(
         answer.get("list"), list
     ):
         raise RemoteError("invalid rclone output")
-    files: list[CloudFile] = []
-    folders: list[str] = []
     for entry in answer["list"]:
         if not isinstance(entry, dict):
             raise RemoteError("invalid rclone output")
@@ -335,6 +513,16 @@ def _parse_listing(
         size = entry.get("Size", -1)
         if not _is_int(size) or size < -1:
             raise RemoteError("invalid rclone output")
+        yield entry, path, is_dir, size
+
+
+def _parse_listing(
+    answer: Any, vault: str
+) -> tuple[list[CloudFile], list[str]]:
+    """Return the files and folders in an answer of ``operations/list``."""
+    files: list[CloudFile] = []
+    folders: list[str] = []
+    for entry, path, is_dir, size in _entries(answer):
         if _excluded(path, is_dir, vault):
             continue
         if is_dir:
@@ -346,6 +534,77 @@ def _parse_listing(
     files.sort(key=lambda one: one.path)
     folders.sort()
     return files, folders
+
+
+def _parse_google(
+    answer: Any, above: str
+) -> tuple[set[CloudFile], set[tuple[str, str]], list[str]]:
+    """Return the files, the folders and the documents without a format.
+
+    Files and folders can have the same path; each has its ID. ``above`` is
+    what comes before each path.
+    """
+    # A file can be in the list twice if it is moved meanwhile.
+    files: set[CloudFile] = set()
+    folders: set[tuple[str, str]] = set()
+    unsupported: list[str] = []
+    for entry, path, is_dir, size in _entries(answer):
+        number, kind = entry.get("ID"), entry.get("MimeType")
+        if (
+            not isinstance(number, str)
+            or not isinstance(kind, str)
+            or not (number or is_dir)
+        ):
+            raise RemoteError("invalid rclone output")
+        path = above + path
+        if is_dir:
+            folders.add((path, number))
+            continue
+        extension = ""
+        is_document = kind.startswith(_GOOGLE_TYPE)
+        if is_document:
+            extension = _OFFICE.get(kind.removeprefix(_GOOGLE_TYPE), "")
+        path += extension
+        if _folded(path).endswith(".cvlt"):
+            continue
+        if is_document and not extension:
+            unsupported.append(path)
+        else:
+            files.add(
+                CloudFile(
+                    path, size, _mtime_ns(entry.get("ModTime")), number,
+                    is_document,
+                )
+            )
+    return files, folders, unsupported
+
+
+def _with_own_names(
+    files: set[CloudFile], folders: set[str]
+) -> list[CloudFile]:
+    """Return ``files`` sorted by path, each with a path of its own.
+
+    Of those with the same path, the first by ID keeps it, unless a folder
+    has it. The others get a number, always the same one if nothing in the
+    cloud changes.
+    """
+    used = {*folders, *(file.path for file in files)}
+    taken = set(folders)
+    # The next number to try for each path.
+    numbers: dict[str, int] = {}
+    result = []
+    for file in sorted(files, key=lambda one: (one.path, one.id)):
+        if file.path in taken:
+            start, extension = os.path.splitext(file.path)
+            number = numbers.get(file.path, 2)
+            while (path := f"{start} ({number}){extension}") in used:
+                number += 1
+            used.add(path)
+            numbers[file.path] = number + 1
+            file = replace(file, path=path)
+        taken.add(file.path)
+        result.append(file)
+    return sorted(result, key=lambda one: one.path)
 
 
 def _excluded(path: str, is_dir: bool, vault: str) -> bool:
@@ -405,6 +664,13 @@ def _failure(text: str, path: str = "") -> RemoteError:
         return AccessEndedError(ended[1])
     if _REFUSED_RE.search(text):
         return AccessEndedError(None)
+    return _plain_failure(text)
+
+
+def _reading_failure(text: str) -> RemoteError:
+    """Return the error for a refusal of an access of its own."""
+    if _READING_ENDED_RE.search(text):
+        return ReadingEndedError()
     return _plain_failure(text)
 
 
